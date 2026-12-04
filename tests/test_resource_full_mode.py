@@ -18,23 +18,25 @@ from src.app.config.settings import settings
 async def test_full_mode_variations():
     """Test that full mode works with different parameter passing methods"""
     
-    # Initialize client and schema builder
-    base_url = settings.OPENPAGES_BASE_URL
-    if base_url and not (base_url.startswith('http://') or base_url.startswith('https://')):
-        base_url = 'https://' + base_url
-    
-    client = OpenPagesClient(
-        base_url,
-        settings.OPENPAGES_AUTHENTICATION_TYPE,
-        settings.OPENPAGES_USERNAME,
-        settings.OPENPAGES_PASSWORD,
-        settings.OPENPAGES_APIKEY,
-        settings.OPENPAGES_AUTHENTICATION_URL,
-        custom_settings=settings,
-        instance_name=settings.OPENPAGES_INSTANCE_NAME
-    )
-    
-    schema_builder = SchemaBuilder(client)
+    # Initialize client and schema builder with mocks
+    from unittest.mock import AsyncMock
+    mock_client = AsyncMock()
+    mock_type_def = {
+        "type_id": "SOXIssue",
+        "label": "Issue",
+        "localizedLabel": "Issue",
+        "description": "SOX Issue schema",
+        "field_definitions": [
+            {"name": "Resource ID", "data_type": "ID_TYPE", "required": True, "read_only": True},
+            {"name": "Name", "data_type": "STRING_TYPE", "required": True, "read_only": False},
+            {"name": "Description", "data_type": "STRING_TYPE", "required": False, "read_only": False},
+            {"name": "OPSS-Iss:Status", "data_type": "ENUM_TYPE", "required": False, "read_only": False, "enum_values": [{"name": "Open"}, {"name": "Closed"}]},
+            {"name": "OPSS-Iss:Priority", "data_type": "ENUM_TYPE", "required": False, "read_only": False, "enum_values": [{"name": "High"}, {"name": "Low"}]},
+        ],
+        "associations": []
+    }
+    schema_builder = SchemaBuilder(mock_client)
+    schema_builder.get_type_definition = AsyncMock(return_value=mock_type_def)
     resource_handlers = ResourceHandlers(schema_builder, settings)
     
     print("Testing full mode resource reading...")

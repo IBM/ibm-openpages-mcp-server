@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2025.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 HTTP Router for Remote MCP Mode
 
@@ -22,7 +35,6 @@ SSE transport compatibility (older MCP Inspector):
 """
 
 import json as _json_module
-import logging
 import asyncio
 import uuid
 import time
@@ -34,11 +46,18 @@ from pydantic import BaseModel
 
 from src.app.auth.channel_auth import require_channel_auth
 from src.app.auth.context_vars import auth_authorization_var, auth_apikey_var
-from src.app.auth.service import PassthroughAuthError
+from src.app.auth.service import PassthroughAuthError, is_basic_auth_scheme
 from src.app.config.settings import settings as _app_settings
+from src.app.mcp.client_info import (
+    clear_all_client_info,
+    forget_client_info,
+    get_client_info_for_session,
+    remember_client_info,
+    set_current_client_info,
+)
+from src.app.observability.logger import get_logger
 
-# Configure logging
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 # Create router. The channel-auth gate runs on every request (incl. initialize)
 # and is a no-op outside production remote mode.
@@ -58,8 +77,42 @@ _sse_connection_queues: Dict[str, asyncio.Queue] = {}
 # Map from session_id → connection_id (set when initialize is processed)
 _session_to_connection: Dict[str, str] = {}
 
+# Resource subscription registry for MCP resources/subscribe support.
+#
+# Structure: session_id → set of bare resource URIs
+#
+# Design rationale — why session_id → set(uri) and not uri → set(session_id):
+#
+#   Every lifecycle event in this file (session expiry, DELETE /mcp, server
+#   restart) is keyed by session_id. The cleanup paths at clear_all_sessions(),
+#   cleanup_expired_sessions(), and delete_session() all receive a session_id
+#   and call .pop(session_id, None) on every side-table. With this orientation,
+#   subscription cleanup is a single O(1) pop — identical to how
+#   _session_to_connection is cleaned up. The inverted structure would require
+#   an O(U) scan over every URI entry to remove the expired session_id.
+#
+# Notification fan-out (get_subscribed_sessions) scans all entries — O(S) where
+# S = number of sessions with subscriptions. This is acceptable because schema
+# change notifications are rare (at most one per 60-second refresh cycle) and
+# session counts in this deployment are bounded by MCP_SESSION_MAX_COUNT, which
+# is a small enterprise-scale ceiling. The O(1) cleanup benefit outweighs the
+# O(S) lookup cost at this scale.
+#
+# Key:   session_id (str)
+# Value: set of bare resource URIs, e.g. {"openpages://schema/SOXIssue"}
+#        URIs are always bare — no ?mode= query params.
+_resource_subscriptions: Dict[str, Set[str]] = {}
+
 # Background cleanup task reference
 _cleanup_task: Optional[asyncio.Task] = None
+
+# Timeout (seconds) for enqueueing a mandatory JSON-RPC response onto a bounded
+# SSE queue.  If the consumer has not drained the queue within this window the
+# response is returned directly in the HTTP body (Streamable HTTP fallback) so
+# the client is never left waiting indefinitely.  The value is chosen to be
+# shorter than the SSE keep-alive interval (15 s) so a dead-consumer situation
+# is detected within a single keep-alive cycle.
+_SSE_RESPONSE_ENQUEUE_TIMEOUT: float = 5.0
 
 # Models
 class JsonRpcRequest(BaseModel):
@@ -100,10 +153,12 @@ def clear_all_sessions():
     This function is called during server lifespan events to ensure
     clean state on restart and prevent stale data accumulation.
     """
-    global _active_sessions, _sse_connection_queues, _session_to_connection
+    global _active_sessions, _sse_connection_queues, _session_to_connection, _resource_subscriptions
     _active_sessions.clear()
     _sse_connection_queues.clear()
     _session_to_connection.clear()
+    _resource_subscriptions.clear()
+    clear_all_client_info()
     logger.info("Cleared all session data")
 
 
@@ -130,13 +185,16 @@ async def cleanup_expired_sessions():
                     expired_sessions.append(session_id)
             
             # Remove expired sessions
+            expired_count = len(expired_sessions)
             for session_id in expired_sessions:
                 _active_sessions.pop(session_id, None)
+                forget_client_info(session_id)
                 # Clean up associated SSE connection
                 conn_id = _session_to_connection.pop(session_id, None)
                 if conn_id:
                     _sse_connection_queues.pop(conn_id, None)
-                logger.info(f"Cleaned up expired session: {session_id} (age: {age:.0f}s)")
+                # Clean up resource subscriptions
+                _resource_subscriptions.pop(session_id, None)
             
             # Clean up orphaned SSE queues (connections without sessions)
             active_conn_ids = set(_session_to_connection.values())
@@ -144,15 +202,21 @@ async def cleanup_expired_sessions():
                 conn_id for conn_id in _sse_connection_queues.keys()
                 if conn_id not in active_conn_ids
             ]
+            orphaned_count = len(orphaned_conns)
             for conn_id in orphaned_conns:
                 _sse_connection_queues.pop(conn_id, None)
                 logger.debug(f"Cleaned up orphaned SSE queue: {conn_id}")
             
             if expired_sessions or orphaned_conns:
                 logger.info(
-                    f"Session cleanup: removed {len(expired_sessions)} expired sessions, "
-                    f"{len(orphaned_conns)} orphaned queues. "
-                    f"Active: {len(_active_sessions)} sessions, {len(_sse_connection_queues)} queues"
+                    "session cleanup complete",
+                    extra={
+                        "operation": "cleanup_expired_sessions",
+                        "expired_sessions_removed": expired_count,
+                        "orphaned_queues_removed": orphaned_count,
+                        "active_sessions": len(_active_sessions),
+                        "active_queues": len(_sse_connection_queues),
+                    },
                 )
         except asyncio.CancelledError:
             logger.info("Session cleanup task cancelled")
@@ -182,6 +246,201 @@ async def stop_cleanup_task():
         logger.info("Stopped session cleanup background task")
 
 
+# ---------------------------------------------------------------------------
+# Resource subscription helpers (MCP resources/subscribe support)
+# ---------------------------------------------------------------------------
+
+def subscribe_session(session_id: Optional[str], uri: str) -> None:
+    """Register a resource URI subscription for a session.
+
+    Called by the resources/subscribe handler in request_processor.py when an
+    agent explicitly subscribes to a schema resource. No-op when session_id is
+    None (e.g. SSE-transport clients such as MCP Inspector that never send a
+    Mcp-Session-Id header).
+
+    Must be called on the main asyncio event loop. No locking needed because
+    all mutations to module-level dicts in this file are single-threaded on the
+    FastAPI event loop.
+
+    Raises:
+        ValueError: If the session already has
+            MCP_RESOURCE_SUBSCRIPTION_MAX_PER_SESSION distinct subscriptions and
+            the requested URI is not already in the set (duplicate subscriptions
+            remain idempotent and never raise).
+
+    Args:
+        session_id: Session identifier returned at initialize, or None.
+        uri: Bare resource URI, e.g. "openpages://schema/SOXIssue".
+             Must not include query parameters.
+    """
+    if not session_id:
+        return
+    existing = _resource_subscriptions.get(session_id)
+    if existing is None:
+        _resource_subscriptions[session_id] = set()
+        existing = _resource_subscriptions[session_id]
+    # Idempotency: if already subscribed, do nothing (no capacity consumed).
+    if uri in existing:
+        return
+    # Enforce per-session cap before adding.
+    cap = _app_settings.MCP_RESOURCE_SUBSCRIPTION_MAX_PER_SESSION
+    if len(existing) >= cap:
+        raise ValueError(
+            f"Subscription limit reached for session (limit={cap}). "
+            "Unsubscribe from an existing resource before adding a new one."
+        )
+    existing.add(uri)
+    logger.debug(
+        f"Session subscribed to resource URI "
+        f"(session={session_id}, uri={uri}, "
+        f"total_for_session={len(existing)})"
+    )
+
+
+def unsubscribe_session(session_id: Optional[str], uri: str) -> None:
+    """Remove a resource URI subscription for a session.
+
+    No-op when session_id is None or the URI was not previously subscribed.
+    Prunes the session's entry from _resource_subscriptions if the set becomes
+    empty after removal.
+
+    Args:
+        session_id: Session identifier, or None.
+        uri: Bare resource URI to unsubscribe from.
+    """
+    if not session_id:
+        return
+    subs = _resource_subscriptions.get(session_id)
+    if subs:
+        subs.discard(uri)
+        if not subs:
+            # Prune empty sets so the registry stays compact
+            _resource_subscriptions.pop(session_id, None)
+    logger.debug(f"Session unsubscribed from resource URI (session={session_id}, uri={uri})")
+
+
+def get_subscribed_sessions(uri: str) -> List[str]:
+    """Return the session IDs that have subscribed to the given URI.
+
+    Used by the notification fan-out path: after a schema refresh completes,
+    SchemaCacheManager calls this to discover which sessions need a
+    notifications/resources/updated message.
+
+    Complexity: O(S) scan over sessions with at least one subscription, where
+    S is bounded by MCP_SESSION_MAX_COUNT. This is acceptable because schema
+    change events are rare (one per 60-second batch at most) and S is small in
+    this enterprise deployment.
+
+    Phantom-delivery window: the returned list is a point-in-time snapshot of
+    _resource_subscriptions. Between this call and the caller's fan-out loop, a
+    session in the list may expire or be deleted by the background cleanup task
+    or a DELETE /mcp request. send_resource_notification handles this gracefully
+    — it returns False when the session has no open SSE queue — so no crash or
+    error occurs. Callers should treat False returns as expected, not anomalies.
+
+    Args:
+        uri: Bare resource URI, e.g. "openpages://schema/SOXIssue".
+
+    Returns:
+        List of session_id strings subscribed to the URI at the time of the
+        call (may be empty). Some entries may no longer be valid by the time
+        the caller iterates the list.
+    """
+    return [sid for sid, uris in _resource_subscriptions.items() if uri in uris]
+
+
+async def send_resource_notification(session_id: str, notification: Dict[str, Any]) -> bool:
+    """Push a JSON-RPC server-initiated notification to a session's SSE queue.
+
+    Looks up the open SSE connection for the session via _session_to_connection
+    and puts the serialised notification dict into the matching
+    _sse_connection_queues entry. Returns False (without raising) when the
+    session has no open SSE stream — Streamable HTTP clients that have not
+    opened a GET /mcp connection will silently miss the notification.
+
+    The queue is bounded (maxsize=256).  When the queue is full the notification
+    is dropped and False is returned rather than blocking the caller.
+
+    Args:
+        session_id: Target session identifier.
+        notification: JSON-RPC 2.0 notification dict.
+                      Must NOT contain an "id" field (notifications have no id).
+
+    Returns:
+        True if the notification was placed on the SSE queue, False otherwise.
+    """
+    conn_id = _session_to_connection.get(session_id)
+    if not conn_id:
+        logger.debug(
+            f"send_resource_notification: session has no linked SSE connection "
+            f"(session={session_id}, method={notification.get('method')})"
+        )
+        return False
+    queue = _sse_connection_queues.get(conn_id)
+    if queue is None:
+        logger.debug(
+            f"send_resource_notification: SSE queue not found "
+            f"(session={session_id}, conn={conn_id}, method={notification.get('method')})"
+        )
+        return False
+    try:
+        queue.put_nowait(_json_module.dumps(notification))
+    except asyncio.QueueFull:
+        logger.warning(
+            "SSE notification queue full — dropping notification",
+            extra={
+                "session": session_id,
+                "conn": conn_id,
+                "uri": notification.get("params", {}).get("uri"),
+                "queue_size": queue.qsize(),
+                "operation": "send_resource_notification",
+            },
+        )
+        return False
+    logger.debug(
+        f"Queued resource notification "
+        f"(session={session_id}, conn={conn_id}, method={notification.get('method')})"
+    )
+    return True
+
+
+async def broadcast_resource_list_changed() -> int:
+    """Send notifications/resources/list_changed to all currently active sessions.
+
+    Per the implementation decision, list_changed is broadcast to all active
+    sessions — not only subscribed ones — because a change in the available
+    resource list is relevant to every connected agent regardless of whether it
+    has called resources/subscribe.
+
+    Takes a snapshot of _active_sessions keys before iterating to avoid
+    dict-mutation issues if a session expires concurrently (same defensive
+    pattern used by cleanup_expired_sessions).
+
+    Returns:
+        The number of sessions to which the notification was successfully queued.
+    """
+    notification = {
+        "jsonrpc": "2.0",
+        "method": "notifications/resources/list_changed",
+        "params": {}
+    }
+    # Snapshot to avoid mutation during iteration
+    session_ids = list(_active_sessions.keys())
+    delivered = 0
+    for sid in session_ids:
+        if await send_resource_notification(sid, notification):
+            delivered += 1
+    logger.info(
+        "broadcast_resource_list_changed complete",
+        extra={
+            "operation": "broadcast_resource_list_changed",
+            "delivered": delivered,
+            "total_sessions": len(session_ids),
+        },
+    )
+    return delivered
+
+
 async def _verify_openpages_access(
     mcp_server,
     authorization: Optional[str],
@@ -190,21 +449,20 @@ async def _verify_openpages_access(
     """Connect-time access probe (runs only at `initialize`).
 
     Resolves the transport credential (HTTP Authorization header — type 1, or the
-    API-key header — type 4) into an OpenPages bearer and makes a real
+    API-key header — type 3) into an OpenPages bearer and makes a real
     GET /api/v2/types. Establishes nothing on its own; on any failure it raises an
     HTTPException so the caller aborts before a session is created (fail-closed).
+
+    ``Authorization: Basic`` is the exception: it is a **channel** credential naming the
+    calling service, never a user, so it bypasses the user resolver and is probed against
+    OpenPages verbatim. See the inline note below for why.
 
     No-op outside user-auth mode (server-credential deployments run on their own
     creds and the channel gate is already skipped there).
 
-    Types 2 & 3 (op_auth_header / op_auth_ticket) are deliberately NOT consulted:
+    Types 2 & 4 (op_auth_header / op_auth_ticket) are deliberately NOT consulted:
     they are body context-var artifacts that don't exist at the HTTP `initialize`
     boundary, and the Orchestrate ticket flow must remain driven per tool call.
-
-    Ticket-only clients (type 3) send no Authorization or API-key header at
-    `initialize`; they present their ticket per tool call.  When neither header
-    credential is present this probe is skipped so that those clients can
-    establish a session and proceed normally.
 
     Raises:
         HTTPException(401): credential resolution failed or OpenPages rejected it (401/403).
@@ -214,40 +472,45 @@ async def _verify_openpages_access(
     if not _app_settings.verify_access_on_connect_active():
         return
 
-    # Skip the probe for ticket-only clients: they carry no header credential at
-    # initialize and will authenticate per tool call via op_auth_ticket (type 3).
-    # Attempting resolve_for_request with no artifacts would raise PassthroughAuthError
-    # and wrongly reject every initialize from these clients.
-    # Server-credential deployments are already handled by verify_access_on_connect_active()
-    # above, so reaching here in user-auth mode with no credentials means the client is
-    # either ticket-only (legitimate) or entirely unauthenticated.  Both are allowed to
-    # proceed to initialize; the per-tool-call auth check will reject the latter when it
-    # attempts to invoke a tool without any artifact.
-    if not authorization and not api_key:
-        return
+    # ── Basic: channel credential, probed directly (no user resolution) ──────
+    # AuthService deliberately refuses to resolve Basic as a user (see
+    # ``is_basic_auth_scheme``), so sending it through the resolver would raise
+    # PassthroughAuthError and 401 the very credential the channel gate just accepted —
+    # the on-prem chat could never establish a session. Probe OpenPages with the header
+    # as-is instead: OP validates it natively, which proves the channel credential is
+    # genuine rather than merely present (the gate only checks presence). Who the caller
+    # *is* stays undecided here; ``op_auth_ticket`` settles that per tool call.
+    #
+    # An API key outranks Basic: it is a real user artifact (type 3) whose exchange also
+    # warms the token cache for subsequent tool calls, so when both are present the
+    # resolver still runs.
+    if authorization and is_basic_auth_scheme(authorization) and not api_key:
+        logger.info("Connect-time probe using Basic channel credential (no user resolution)")
+        auth_override = authorization
+    else:
+        try:
+            result = await mcp_server.auth_service.resolve_for_request(
+                authorization=authorization,  # type 1 — passthrough, no exchange
+                api_key=api_key,              # type 3 — real exchange, caches bearer for later tool calls
+            )
+        except PassthroughAuthError:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication failed",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        except Exception:
+            # Token-exchange / IDP failures — never log credential values.
+            logger.warning("Connect-time credential resolution failed")
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication failed",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        auth_override = result.auth_override
 
     try:
-        result = await mcp_server.auth_service.resolve_for_request(
-            authorization=authorization,  # type 1 — passthrough, no exchange
-            api_key=api_key,              # type 4 — real exchange, caches bearer for later tool calls
-        )
-    except PassthroughAuthError:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication failed",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    except Exception:
-        # Token-exchange / IDP failures — never log credential values.
-        logger.warning("Connect-time credential resolution failed")
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication failed",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    try:
-        await mcp_server.client.verify_access(auth_override=result.auth_override)
+        await mcp_server.client.verify_access(auth_override=auth_override)
     except httpx.HTTPStatusError as e:
         if e.response.status_code in (401, 403):
             raise HTTPException(
@@ -304,7 +567,7 @@ async def jsonrpc_endpoint(request: Request):
         except Exception:
             _method_preview = "?"
         
-        # Capture transport-level auth artifacts (types 1 & 4) as request-scoped
+        # Capture transport-level auth artifacts (types 1 & 3) as request-scoped
         # ContextVars so they reach the tool handlers without crossing the LLM
         # argument surface. NOTE: we deliberately do NOT copy these into
         # op_auth_header (that would collapse types 1/2 and let a channel/header
@@ -319,6 +582,21 @@ async def jsonrpc_endpoint(request: Request):
                 break
         auth_authorization_var.set(auth_header)
         auth_apikey_var.set(api_key_header)
+
+        # Republish the calling client's identity (from its initialize handshake)
+        # for the duration of this request, so AI auditing can name the agent that
+        # made a change without asking the model to name itself.
+        #
+        # Only a session id that is currently active is trusted for this lookup.
+        # Session enforcement below is off by default, so without this check a
+        # request presenting someone else's session header would get that
+        # client's name stamped on its audit records.
+        _client_session_id = request.headers.get("mcp-session-id")
+        set_current_client_info(
+            get_client_info_for_session(_client_session_id)
+            if _client_session_id in _active_sessions
+            else None
+        )
 
         logger.debug(f"MCP request body (first 200 bytes): {_preview}")
         
@@ -379,8 +657,20 @@ async def jsonrpc_endpoint(request: Request):
         if method == "initialize":
             await _verify_openpages_access(mcp_server, auth_header, api_key_header)
 
+        # Resolve session_id for subscribe/unsubscribe handlers.
+        # Modern Streamable HTTP clients send Mcp-Session-Id header.
+        # Old SSE-transport clients (MCP Inspector) never send the header but do
+        # POST with ?connection_id=<uuid>; look up their session via the mapping.
+        _request_session_id = request.headers.get("mcp-session-id")
+        if not _request_session_id and _conn_id_for_enforcement:
+            # SSE-transport client: reverse-lookup session from the connection_id
+            for _sid, _cid in _session_to_connection.items():
+                if _cid == _conn_id_for_enforcement:
+                    _request_session_id = _sid
+                    break
+
         # Process request
-        response = await mcp_server.run_streamable_http(request_data)
+        response = await mcp_server.run_streamable_http(request_data, session_id=_request_session_id)
         
         # For notifications, return 202 Accepted with no body as per MCP spec
         if is_notification:
@@ -401,7 +691,13 @@ async def jsonrpc_endpoint(request: Request):
             session_id = str(uuid.uuid4())
             current_time = time.time()
             _active_sessions[session_id] = (current_time, current_time)
-            
+
+            # Bind the handshake's clientInfo to this session so later tools/call
+            # requests can attribute changes to the agent that made them.
+            remember_client_info(
+                session_id, request_data.get("params", {}).get("clientInfo")
+            )
+
             # Link session to SSE connection if one is waiting (old SSE transport)
             conn_id = request.query_params.get("connection_id")
             if conn_id and conn_id in _sse_connection_queues:
@@ -414,34 +710,43 @@ async def jsonrpc_endpoint(request: Request):
                 headers={"Mcp-Session-Id": session_id}
             )
         
-        # Detect SSE-transport clients (e.g. MCP Inspector) and route response
-        # back over the SSE stream as 'event: message'.
+        # Route JSON-RPC responses for old SSE-transport clients (MCP Inspector).
+        # Inspector POSTs with ?connection_id=<uuid>; push the response onto its
+        # SSE queue and return 202 so the body-less SSE stream forwards it as
+        # 'event: message'.
         #
-        # Two routing strategies (tried in order):
-        #   1. connection_id query param — the Inspector POSTs to the endpoint URL
-        #      that includes ?connection_id=<uuid>, so we can route directly without
-        #      needing the Mcp-Session-Id header (which the Inspector may not send).
-        #   2. Mcp-Session-Id header — modern clients that do send the session header
-        #      but also have an open SSE stream (less common, belt-and-suspenders).
-        #
-        # If neither matches, fall through to Streamable HTTP: return JSON in body.
+        # Modern Streamable HTTP clients always receive the JSON response in the
+        # HTTP body — the GET /mcp stream is exclusively for server-initiated
+        # notifications and must never carry JSON-RPC responses.
         conn_id_from_query = request.query_params.get("connection_id")
         if conn_id_from_query and conn_id_from_query in _sse_connection_queues:
             response_json = _json_module.dumps(response)
-            await _sse_connection_queues[conn_id_from_query].put(response_json)
-            logger.debug(f"Pushed response for '{method}' to SSE queue via connection_id query param (conn={conn_id_from_query})")
-            return Response(status_code=202)
-        
-        incoming_session_id = request.headers.get("mcp-session-id")
-        if incoming_session_id and incoming_session_id in _session_to_connection:
-            conn_id = _session_to_connection[incoming_session_id]
-            if conn_id in _sse_connection_queues:
-                response_json = _json_module.dumps(response)
-                await _sse_connection_queues[conn_id].put(response_json)
-                logger.debug(f"Pushed response for '{method}' to SSE queue via session header (conn={conn_id})")
+            queue = _sse_connection_queues[conn_id_from_query]
+            try:
+                await asyncio.wait_for(
+                    queue.put(response_json),
+                    timeout=_SSE_RESPONSE_ENQUEUE_TIMEOUT,
+                )
+                logger.debug(
+                    f"Pushed response for '{method}' to SSE queue via connection_id query param"
+                    f" (conn={conn_id_from_query})"
+                )
                 return Response(status_code=202)
-        
-        # All other responses (Streamable HTTP clients): return JSON in HTTP body
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "SSE response queue enqueue timed out — falling back to HTTP body",
+                    extra={
+                        "operation": "sse_response_enqueue",
+                        "connection_id": conn_id_from_query,
+                        "queue_size": queue.qsize(),
+                        "method": method,
+                    },
+                )
+                # Fall through to the direct HTTP body return below.
+
+        # All other responses (Streamable HTTP clients): return JSON in HTTP body.
+        # Do NOT push onto the GET /mcp notification stream — that stream is only
+        # for server-initiated notifications, not JSON-RPC responses.
         return Response(
             content=_json_module.dumps(response),
             media_type="application/json"
@@ -481,9 +786,15 @@ async def jsonrpc_endpoint(request: Request):
                 media_type="application/json",
                 status_code=500
             )
+    finally:
+        # Drop the caller's identity on the way out. The lookup above already
+        # overwrites it at the top of every request, so this is belt-and-braces
+        # rather than a fix for a known leak — it keeps the invariant local
+        # instead of depending on the next request to reset it.
+        set_current_client_info(None)
 
 # Helper function for SSE streaming
-async def sse_stream(post_url: str, conn_id: Optional[str] = None):
+async def sse_stream(post_url: str, conn_id: Optional[str] = None, session_id: Optional[str] = None):
     """
     Generate SSE events per MCP Streamable HTTP spec (2025-03-26).
     
@@ -498,6 +809,7 @@ async def sse_stream(post_url: str, conn_id: Optional[str] = None):
     Args:
         post_url: The absolute URL of the POST endpoint for JSON-RPC requests
         conn_id: Connection ID for the SSE response queue (old transport)
+        session_id: Mcp-Session-Id associated with this stream (for cleanup)
         
     Yields:
         SSE-formatted strings
@@ -535,9 +847,29 @@ async def sse_stream(post_url: str, conn_id: Optional[str] = None):
         # Clean up connection queue on disconnect
         if conn_id:
             _sse_connection_queues.pop(conn_id, None)
-            logger.debug(f"SSE stream closed, cleaned up conn={conn_id}")
+            logger.debug(
+                "SSE stream closed",
+                extra={
+                    "operation": "sse_stream_cleanup",
+                    "connection_id": conn_id,
+                    "session_id": session_id,
+                },
+            )
         else:
             logger.debug("SSE stream closed")
+        # Remove the session→connection mapping only when it still points to
+        # this departing connection.  A newer reconnect may have already replaced
+        # it, and we must not evict the replacement.
+        if session_id and _session_to_connection.get(session_id) == conn_id:
+            _session_to_connection.pop(session_id, None)
+            logger.debug(
+                "SSE session mapping removed on disconnect",
+                extra={
+                    "operation": "sse_stream_cleanup",
+                    "session_id": session_id,
+                    "connection_id": conn_id,
+                },
+            )
 
 # GET endpoint for mcp-proxy connection with SSE support
 @router.get("")
@@ -558,11 +890,44 @@ async def mcp_proxy_connection(request: Request):
         logger.warning(f"GET /mcp: unknown session '{session_id}'")
         raise HTTPException(status_code=404, detail="Session not found")
 
+    # Enforce SSE connection cap before allocating any resources.
+    if len(_sse_connection_queues) >= _app_settings.MCP_SSE_MAX_CONNECTIONS:
+        logger.warning(
+            f"GET /mcp: SSE connection limit reached "
+            f"({_app_settings.MCP_SSE_MAX_CONNECTIONS}), rejecting request"
+        )
+        raise HTTPException(status_code=503, detail="Too many SSE connections")
+
     # Generate a connection ID for this SSE stream.
-    # The endpoint event URL includes this ID so POST requests can route
-    # responses back to this specific SSE connection.
+    # For old SSE-transport clients (MCP Inspector) the endpoint event URL
+    # includes this ID so POST requests can route responses back over the stream.
+    # For modern Streamable HTTP clients the stream carries notifications only.
     conn_id = str(uuid.uuid4())
-    _sse_connection_queues[conn_id] = asyncio.Queue()
+    _sse_connection_queues[conn_id] = asyncio.Queue(maxsize=256)
+
+    # Associate the session with this connection so server-initiated
+    # notifications (send_resource_notification) can find the queue.
+    # Only set when the client is using the Streamable HTTP transport
+    # (identified by the Mcp-Session-Id header).  Old SSE-transport clients
+    # (Inspector) link session→connection at initialize time via ?connection_id=,
+    # not here, so we must not overwrite that mapping with the new conn_id.
+    if session_id and session_id in _active_sessions:
+        existing_conn = _session_to_connection.get(session_id)
+        if existing_conn and existing_conn in _sse_connection_queues:
+            # Old SSE transport: session already linked to an active connection;
+            # update to the new one (client reconnected its SSE stream).
+            _session_to_connection[session_id] = conn_id
+        elif not existing_conn:
+            # Streamable HTTP or first connection: set the mapping.
+            _session_to_connection[session_id] = conn_id
+        logger.debug(
+            "SSE session mapped to connection",
+            extra={
+                "operation": "mcp_proxy_connection",
+                "session_id": session_id,
+                "connection_id": conn_id,
+            },
+        )
 
     # Build the absolute POST URL for the endpoint event
     base_url = str(request.base_url).rstrip("/")
@@ -570,7 +935,7 @@ async def mcp_proxy_connection(request: Request):
     logger.debug(f"SSE connection opened, conn={conn_id}, session={session_id}, post_url={post_url}")
 
     return StreamingResponse(
-        sse_stream(post_url, conn_id=conn_id),
+        sse_stream(post_url, conn_id=conn_id, session_id=session_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -593,12 +958,21 @@ async def delete_session(request: Request):
     if session_id:
         if session_id in _active_sessions:
             _active_sessions.pop(session_id, None)
+            forget_client_info(session_id)
             # Clean up SSE connection queue if linked
             conn_id = _session_to_connection.pop(session_id, None)
             if conn_id:
                 _sse_connection_queues.pop(conn_id, None)
-                logger.debug(f"Cleaned up SSE connection {conn_id} for session {session_id}")
-            logger.info(f"MCP session terminated: {session_id} (remaining: {len(_active_sessions)})")
+            # Clean up resource subscriptions
+            _resource_subscriptions.pop(session_id, None)
+            logger.info(
+                "session deleted",
+                extra={
+                    "operation": "delete_session",
+                    "session_id": session_id,
+                    "connection_id": conn_id,
+                },
+            )
             return Response(status_code=200)
         else:
             logger.warning(f"DELETE /mcp: unknown session '{session_id}'")

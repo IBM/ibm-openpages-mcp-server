@@ -18,23 +18,39 @@ from src.app.config.settings import settings
 async def test_simple_resource_reading():
     """Test that resources are read correctly in full mode with minified JSON"""
     
-    # Initialize client and schema builder
-    base_url = settings.OPENPAGES_BASE_URL
-    if base_url and not (base_url.startswith('http://') or base_url.startswith('https://')):
-        base_url = 'https://' + base_url
-    
-    client = OpenPagesClient(
-        base_url,
-        settings.OPENPAGES_AUTHENTICATION_TYPE,
-        settings.OPENPAGES_USERNAME,
-        settings.OPENPAGES_PASSWORD,
-        settings.OPENPAGES_APIKEY,
-        settings.OPENPAGES_AUTHENTICATION_URL,
-        custom_settings=settings,
-        instance_name=settings.OPENPAGES_INSTANCE_NAME
-    )
-    
-    schema_builder = SchemaBuilder(client)
+    # Initialize client and schema builder with mocks
+    from unittest.mock import AsyncMock
+    mock_client = AsyncMock()
+    mock_type_def_issue = {
+        "type_id": "SOXIssue",
+        "label": "Issue",
+        "localizedLabel": "Issue",
+        "description": "SOX Issue schema",
+        "field_definitions": [
+            {"name": "Resource ID", "data_type": "ID_TYPE", "required": True, "read_only": True},
+            {"name": "Name", "data_type": "STRING_TYPE", "required": True, "read_only": False},
+            {"name": "Description", "data_type": "STRING_TYPE", "required": False, "read_only": False},
+            {"name": "OPSS-Iss:Status", "data_type": "ENUM_TYPE", "required": False, "read_only": False, "enum_values": [{"name": "Open"}, {"name": "Closed"}]},
+        ],
+        "associations": []
+    }
+    mock_type_def_control = {
+        "type_id": "SOXControl",
+        "label": "Control",
+        "localizedLabel": "Control",
+        "description": "SOX Control schema",
+        "field_definitions": [
+            {"name": "Resource ID", "data_type": "ID_TYPE", "required": True, "read_only": True},
+            {"name": "Name", "data_type": "STRING_TYPE", "required": True, "read_only": False},
+        ],
+        "associations": []
+    }
+    schema_builder = SchemaBuilder(mock_client)
+    async def mock_get_def(type_name, *args, **kwargs):
+        if type_name == "SOXControl":
+            return mock_type_def_control
+        return mock_type_def_issue
+    schema_builder.get_type_definition = AsyncMock(side_effect=mock_get_def)
     resource_handlers = ResourceHandlers(schema_builder, settings)
     
     print("Testing simplified resource reading (full mode, minified JSON)...")
@@ -121,7 +137,7 @@ async def test_simple_resource_reading():
     
     print("\n" + "=" * 70)
     print("All tests completed!")
-    print(f"\nCache stats: {resource_handlers.get_schema_cache_stats()}")
+    print(f"\nCache stats: {await resource_handlers.get_schema_cache_stats()}")
 
 
 if __name__ == "__main__":

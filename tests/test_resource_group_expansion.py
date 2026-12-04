@@ -14,6 +14,7 @@ async def test_resource_expands_field_groups():
     
     # Mock settings with object type that uses @group notation
     mock_settings = MagicMock()
+    mock_settings.INCLUDE_ALL_OBJECT_TYPES = False
     mock_settings.OPENPAGES_OBJECT_TYPES = [
         {
             "type_id": "TestType",
@@ -55,7 +56,7 @@ async def test_resource_expands_field_groups():
     resource_handlers = ResourceHandlers(mock_schema_builder, mock_settings)
     
     # Build schema content
-    schema_content = resource_handlers._build_schema_content(
+    schema_content = await resource_handlers._build_schema_content(
         type_id="TestType",
         type_def=mock_type_def,
         obj_config=mock_settings.OPENPAGES_OBJECT_TYPES[0]
@@ -89,6 +90,7 @@ async def test_resource_handles_invalid_group():
     
     # Mock settings with invalid group reference
     mock_settings = MagicMock()
+    mock_settings.INCLUDE_ALL_OBJECT_TYPES = False
     mock_settings.OPENPAGES_OBJECT_TYPES = [
         {
             "type_id": "TestType",
@@ -126,7 +128,7 @@ async def test_resource_handles_invalid_group():
     resource_handlers = ResourceHandlers(mock_schema_builder, mock_settings)
     
     # Build schema content - should not raise exception
-    schema_content = resource_handlers._build_schema_content(
+    schema_content = await resource_handlers._build_schema_content(
         type_id="TestType",
         type_def=mock_type_def,
         obj_config=mock_settings.OPENPAGES_OBJECT_TYPES[0]

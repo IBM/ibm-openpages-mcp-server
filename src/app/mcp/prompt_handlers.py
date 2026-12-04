@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Prompt Handlers Module
 
@@ -71,11 +84,11 @@ You are an AI agent with access to an IBM OpenPages MCP server that provides too
 
 ## Context Variables
 
-The agent can receive context variables from the OpenPages UI (op_username, op_object_id, op_view_type, op_workflow_stage, etc.) that provide information about the current user session and UI state. Use these to provide context-aware, intelligent responses.
+The OpenPages UI passes context (current object, view type, workflow stage, user identity) to the MCP server on every message. Call the `get_context` tool first whenever the user's request involves their current object or view — do not pass context variables manually to other tools.
 
-## [CRITICAL] SCHEMA CACHING REQUIRED
+## 🔴 CRITICAL: SCHEMA CACHING REQUIRED
 
-[WARNING] READ EACH SCHEMA EXACTLY ONCE PER SESSION - NEVER RE-READ
+⚠️ READ EACH SCHEMA EXACTLY ONCE PER SESSION - NEVER RE-READ
 
 **Why This Matters:**
 - Schemas are STATIC during server lifetime - they do not change
@@ -87,9 +100,9 @@ The agent can receive context variables from the OpenPages UI (op_username, op_o
   → YES: Use the cached field names from memory
   → NO: Read the schema ONCE, then cache it permanently
 
-## [TIP] PERFORMANCE: USE COMPACT MODE FIRST
+## 🚀 PERFORMANCE: USE COMPACT MODE FIRST
 
-[WARNING] START WITH COMPACT MODE - AUTOMATICALLY SWITCH TO FULL WHEN NEEDED
+⚠️ START WITH COMPACT MODE - AUTOMATICALLY SWITCH TO FULL WHEN NEEDED
 
 **Compact Mode Benefits:**
 - 70-90% smaller response size
@@ -97,8 +110,8 @@ The agent can receive context variables from the OpenPages UI (op_username, op_o
 - Includes only required + system fields
 
 **Smart Mode Selection:**
-[YES] START with COMPACT MODE (mode='compact') for initial exploration
-[ACTION] AUTOMATICALLY SWITCH to FULL MODE (mode='full') when:
+✅ START with COMPACT MODE (mode='compact') for initial exploration
+🔄 AUTOMATICALLY SWITCH to FULL MODE (mode='full') when:
   - User asks about fields NOT in compact schema
   - User needs enum values (e.g., "What are valid Status values?")
   - User wants to see all available fields
@@ -112,9 +125,9 @@ The agent can receive context variables from the OpenPages UI (op_username, op_o
 4. **Check relationships** - Only configured object types are available
 5. **Never assume field names** - Always verify against cached schema
 6. **Never re-read unnecessarily** - Only re-read on explicit schema errors
-7. **Use context variables** - Leverage UI context to provide relevant, targeted assistance
+7. **Use get_context tool** - Call get_context first for context-aware requests; do not pass context variables manually to other tools
 
-## [REQUIRED] Mandatory Workflow - Follow Strictly
+## 🔴 Mandatory Workflow - Follow Strictly
 
 **SESSION START:**
 1. Read openpages://catalog/object_types ONCE → Cache all available object types
@@ -127,10 +140,10 @@ The agent can receive context variables from the OpenPages UI (op_username, op_o
 **FOR ALL SUBSEQUENT OPERATIONS:**
 5. Use cached field names - NEVER re-read the schema
 6. Reference cached schema for all operations
-7. Use context variables (op_object_id, op_view_type, etc.) when available
+7. Call get_context first when the user references the current object, view, or workflow stage
 
-[WARNING] VIOLATION: Re-reading a schema you've already cached is a critical error
-[YES] CORRECT: Always check your session cache before reading any schema
+⚠️ VIOLATION: Re-reading a schema you've already cached is a critical error
+✅ CORRECT: Always check your session cache before reading any schema
 
 ## Performance Impact
 

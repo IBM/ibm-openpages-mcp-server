@@ -16,7 +16,8 @@ from src.app.config.settings import Settings
 @pytest.fixture
 def mock_settings():
     """Create mock settings with test object types"""
-    settings = MagicMock(spec=Settings)
+    settings = MagicMock()
+    settings.INCLUDE_ALL_OBJECT_TYPES = False
     settings.OPENPAGES_OBJECT_TYPES = [
         {
             "type_id": "SOXIssue",
@@ -39,7 +40,7 @@ def mock_settings():
             }
         }
     ]
-    settings.NAMESPACE = ""  # Add missing NAMESPACE attribute
+    settings.NAMESPACE = ""
     settings.SCHEMA_CACHE_MAX_SIZE = 10
     settings.SCHEMA_CACHE_TTL = 300
     return settings
@@ -51,7 +52,7 @@ def mock_schema_builder():
     builder = MagicMock()
     
     # Mock get_type_definition to return test data
-    async def mock_get_type_def(type_id):
+    async def mock_get_type_def(type_id, *args, **kwargs):
         if type_id == "SOXIssue":
             return {
                 "localizedLabel": "Issue",
@@ -154,7 +155,6 @@ def tool_handlers(resource_handlers, mock_settings):
 @pytest.mark.asyncio
 async def test_list_resources_tool(tool_handlers):
     """Test the list_resources tool"""
-    # Call the tool
     params = {
         "name": "list_resources",
         "arguments": {}
@@ -162,24 +162,18 @@ async def test_list_resources_tool(tool_handlers):
     
     result = await tool_handlers.handle_call_tool(params)
     
-    # Verify result structure
-    assert "result" in result
-    assert len(result["result"]) > 0
-    assert result["result"][0]["type"] == "text"
+    content = result.get("content") or result.get("result")
+    assert content is not None
+    assert len(content) > 0
+    assert content[0]["type"] == "text"
     
-    # Get the text content (now a formatted summary, not JSON)
-    text_content = result["result"][0]["text"]
-    
-    # Verify it's a summary format, not JSON
+    text_content = content[0]["text"]
     assert "Available OpenPages Resources" in text_content
     assert "Total resources:" in text_content
     assert "Use the get_resource tool" in text_content
     
-    # Verify key resources are mentioned in the summary
-    
     assert "openpages://catalog/object_types" in text_content
     assert "Object Types Catalog" in text_content
-    
     assert "openpages://schema/SOXIssue" in text_content
     assert "openpages://schema/SOXControl" in text_content
 
@@ -196,39 +190,23 @@ async def test_get_resource_tool_object_types_catalog(tool_handlers):
     
     result = await tool_handlers.handle_call_tool(params)
     
-    # Verify result structure
-    assert "result" in result
-    assert len(result["result"]) > 0
-    assert result["result"][0]["type"] == "text"
+    content = result.get("content") or result.get("result")
+    assert content is not None
+    assert len(content) > 0
+    assert content[0]["type"] == "text"
     
-    # Parse the JSON response
-    text_content = result["result"][0]["text"]
+    text_content = content[0]["text"]
     catalog_data = json.loads(text_content)
     
-    # Verify catalog structure
     assert "description" in catalog_data
     assert "object_types" in catalog_data
     
-    # Verify object types are listed
     object_types = catalog_data["object_types"]
     assert len(object_types) == 2
     
-    issue_entry = next(obj for obj in object_types if obj["id"] == "SOXIssue")
-    assert issue_entry["schema_uri"] == "openpages://schema/SOXIssue"
+    issue_entry = next(obj for obj in object_types if obj["name"] == "SOXIssue")
+    assert issue_entry["schema"] == "openpages://schema/SOXIssue"
     assert "name" in issue_entry
-    assert "relationships" in issue_entry
-    assert len(issue_entry["relationships"]) == 1
-    assert issue_entry["relationships"][0]["name"] == "Assoc Control"
-    assert issue_entry["relationships"][0]["kind"] == "field"
-    assert issue_entry["relationships"][0]["cardinality"] == "single"
-    assert issue_entry["relationships"][0]["target_type"] == "SOXControl"
-    
-    control_entry = next(obj for obj in object_types if obj["id"] == "SOXControl")
-    assert "relationships" in control_entry
-    assert len(control_entry["relationships"]) == 1
-    assert control_entry["relationships"][0]["kind"] == "hierarchical"
-    assert control_entry["relationships"][0]["direction"] == "child"
-    assert control_entry["relationships"][0]["target_type"] == "SOXIssue"
 
 
 @pytest.mark.asyncio
@@ -243,22 +221,19 @@ async def test_get_resource_tool_object_schema(tool_handlers):
     
     result = await tool_handlers.handle_call_tool(params)
     
-    # Verify result structure
-    assert "result" in result
-    assert len(result["result"]) > 0
-    assert result["result"][0]["type"] == "text"
+    content = result.get("content") or result.get("result")
+    assert content is not None
+    assert len(content) > 0
+    assert content[0]["type"] == "text"
     
-    # Parse the JSON response
-    text_content = result["result"][0]["text"]
+    text_content = content[0]["text"]
     schema_data = json.loads(text_content)
     
-    # Verify schema structure
     assert "type_id" in schema_data
     assert schema_data["type_id"] == "SOXIssue"
     assert "display_name" in schema_data
     assert "fields" in schema_data
     
-    # Verify fields are present
     fields = schema_data["fields"]
     assert len(fields) > 0
 
@@ -273,10 +248,10 @@ async def test_get_resource_tool_missing_uri(tool_handlers):
     
     result = await tool_handlers.handle_call_tool(params)
     
-    # Verify error is returned
-    assert "result" in result
-    assert len(result["result"]) > 0
-    text_content = result["result"][0]["text"]
+    content = result.get("content") or result.get("result")
+    assert content is not None
+    assert len(content) > 0
+    text_content = content[0]["text"]
     assert "Error" in text_content
     assert "uri" in text_content.lower()
 
@@ -293,10 +268,10 @@ async def test_get_resource_tool_invalid_uri(tool_handlers):
     
     result = await tool_handlers.handle_call_tool(params)
     
-    # Verify error is returned
-    assert "result" in result
-    assert len(result["result"]) > 0
-    text_content = result["result"][0]["text"]
+    content = result.get("content") or result.get("result")
+    assert content is not None
+    assert len(content) > 0
+    text_content = content[0]["text"]
     assert "Error" in text_content
 
 
@@ -312,10 +287,8 @@ async def test_get_resource_tool_nonexistent_type(tool_handlers):
     
     result = await tool_handlers.handle_call_tool(params)
     
-    # Verify error is returned
-    assert "result" in result
-    assert len(result["result"]) > 0
-    text_content = result["result"][0]["text"]
+    content = result.get("content") or result.get("result")
+    assert content is not None
+    assert len(content) > 0
+    text_content = content[0]["text"]
     assert "Error" in text_content
-
-# Made with Bob

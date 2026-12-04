@@ -29,7 +29,8 @@ def make_mock_client():
 
 def make_mock_settings(object_types=None):
     """Create mock settings"""
-    settings = MagicMock(spec=Settings)
+    settings = MagicMock()
+    settings.INCLUDE_ALL_OBJECT_TYPES = False
     settings.OPENPAGES_OBJECT_TYPES = object_types or [
         {"type_id": "SOXIssue", "display_name": "Issue", "path_prefix": "Issue", "namespace": "openpages"}
     ]
@@ -66,7 +67,7 @@ class TestLRUCache:
         client = make_mock_client()
         call_count = 0
 
-        async def mock_get_type_def(type_id):
+        async def mock_get_type_def(type_id, *args, **kwargs):
             nonlocal call_count
             call_count += 1
             return {"id": type_id, "field_definitions": []}
@@ -187,8 +188,7 @@ class TestResourceHandlersSchemaCache:
         # Cache should be initialized
         assert handlers._schema_cache is not None
         assert len(handlers._schema_cache) == 0
-        # Max size = SCHEMA_CACHE_MAX_SIZE * 3 (3 modes per type)
-        assert handlers._schema_cache_max_size == 30
+        assert handlers._schema_cache_max_size == 10
         assert handlers._schema_cache_ttl == 300
 
     @pytest.mark.asyncio
@@ -196,7 +196,7 @@ class TestResourceHandlersSchemaCache:
         """Test that schema cache is used on second read of same resource"""
         mock_settings = make_mock_settings()
 
-        async def mock_get_type_def(type_id):
+        async def mock_get_type_def(type_id, *args, **kwargs):
             return {
                 "localizedLabel": f"{type_id} Label",
                 "description": f"Description for {type_id}",

@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2025.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Generic Object Tools for OpenPages MCP Server
 Provides tools for working with any object type in OpenPages
@@ -7,42 +20,31 @@ import logging
 import json
 import re
 import urllib.parse
-from datetime import datetime
 from typing import Any, Dict, List, Optional
+
+_DATE_PARAM_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+
+
+def validate_date_param(val: str, param_name: str) -> str:
+    """Validate that a date parameter is a well-formed ISO date/datetime string."""
+    if not val or not isinstance(val, str) or not _DATE_PARAM_RE.match(val.strip()):
+        raise ValueError(
+            f"Invalid date format for '{param_name}': expected YYYY-MM-DD or ISO datetime, got '{val}'"
+        )
+    return val.strip()
 
 from mcp.types import TextContent  # type: ignore
 
 from src.app.core.openpages_client import OpenPagesClient
+from src.app.mcp.ai_audit import AI_AUDIT_ARGUMENTS, AiContext
+from src.app.mcp.schema_builder import is_title_required
 from src.app.tools.base_tool import BaseTool
 from src.app.observability.logger import get_logger, log_method_call
 
 # Configure logging
 logger = get_logger(__name__)
-
-
-def validate_date_param(value: str, param_name: str) -> str:
-    """Validate a date parameter before interpolating it into an OQL query.
-
-    Accepts any value that Python's datetime.fromisoformat() can parse
-    (YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, etc.).  A valid ISO date string
-    contains only digits, dashes, colons, 'T', 'Z', and '+' — none of
-    which can escape an OQL string literal — so no additional escaping is
-    needed after this check passes.
-
-    Raises:
-        ValueError: If the value does not parse as a valid ISO date/datetime.
-    """
-    try:
-        # Python < 3.11 does not accept a trailing "Z" in fromisoformat; normalise first.
-        datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except (ValueError, TypeError):
-        raise ValueError(
-            f"Invalid date value for '{param_name}': {value!r}. "
-            "Expected an ISO 8601 date (e.g. '2024-01-31') or "
-            "datetime (e.g. '2024-01-31T00:00:00')."
-        )
-    return value
-
 
 class GenericObjectTools(BaseTool):
     """
@@ -197,15 +199,19 @@ class GenericObjectTools(BaseTool):
             return [TextContent(type="text", text=f"Error retrieving field definitions: {str(e)}")]
     
     @log_method_call(log_args=True, level=logging.DEBUG)
-    async def upsert_object(self, arguments: Dict[str, Any], auth_override: Optional[str] = None) -> List[TextContent]:
+    async def upsert_object(
+        self,
+        arguments: Dict[str, Any],
+        auth_override: Optional[str] = None,
+        ai_context: Optional[AiContext] = None,
+    ) -> List[TextContent]:
         """
         Create or update an object in OpenPages (upsert operation)
-        
+
         Args:
             arguments: Tool arguments
                 - id: Resource ID for direct lookup (optional)
                 - path: Full path for lookup (optional)
-            auth_override: Optional auth header override for per-request auth
                 - name: Name of the object (required)
                 - operation: "insert", "update", or "auto" (default: "auto")
                 - title: Object title (optional)
@@ -214,7 +220,11 @@ class GenericObjectTools(BaseTool):
                 - primaryParentType: Parent object type (optional, used with primaryParentName)
                 - primaryParentName: Parent object name (optional, used with primaryParentType)
                 - Any other field defined in the schema (optional)
-                
+            auth_override: Optional auth header override for per-request auth
+            ai_context: Optional resolved AI provenance object (see mcp/ai_audit.py).
+                Placed verbatim in the REST payload so OpenPages records who made
+                the change and why.
+
         Returns:
             List of text content with upserted object information
         """
@@ -317,9 +327,13 @@ class GenericObjectTools(BaseTool):
         
         # Now perform the appropriate operation
         if should_update and existing_object_id:
-            return await self._perform_update(existing_object_id, name, arguments, auth_override=auth_override)
+            return await self._perform_update(
+                existing_object_id, name, arguments, auth_override=auth_override, ai_context=ai_context
+            )
         else:
-            return await self._perform_insert(name, arguments, auth_override=auth_override)
+            return await self._perform_insert(
+                name, arguments, auth_override=auth_override, ai_context=ai_context
+            )
     
     async def _process_association_fields(self, arguments: Dict[str, Any]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
@@ -545,15 +559,22 @@ class GenericObjectTools(BaseTool):
             logger.error(f"Error resolving association value '{value}': {e}")
             return None
 
-    async def _perform_insert(self, name: str, arguments: Dict[str, Any], auth_override: Optional[str] = None) -> List[TextContent]:
+    async def _perform_insert(
+        self,
+        name: str,
+        arguments: Dict[str, Any],
+        auth_override: Optional[str] = None,
+        ai_context: Optional[AiContext] = None,
+    ) -> List[TextContent]:
         """
         Perform insert operation
-        
+
         Args:
             name: Name of the object
             arguments: Tool arguments
             auth_override: Optional auth header override for per-request auth
-            
+            ai_context: Optional resolved AI provenance object for the REST payload
+
         Returns:
             List of text content with created object information
         """
@@ -584,6 +605,19 @@ class GenericObjectTools(BaseTool):
             logger.info(f"primaryParentId appears to be a path: {primaryParentId}")
             primaryParentId = await self.resolve_path_to_id(primaryParentId, auth_override=auth_override)
         
+        # If title is required for this type and was not supplied, default it to name.
+        if not title:
+            try:
+                type_info = await self.get_type_definition(self.type_id, auth_override=auth_override)
+                if is_title_required(type_info):
+                    title = name
+                    logger.info(
+                        f"Title is required for {self.type_id} and was not supplied; "
+                        f"defaulting to name: '{name}'"
+                    )
+            except Exception as _te:
+                logger.debug(f"Could not check is_title_required for {self.type_id}: {_te}")
+
         # Prepare content data
         content_data: dict[str, Any] = {
             "name": name,
@@ -593,7 +627,13 @@ class GenericObjectTools(BaseTool):
             "fields": [],
             "type_definition_id": self.type_id
         }
-        
+
+        # AI provenance for the audit trail. Already validated as complete by
+        # ai_audit.build_ai_context — OpenPages rolls the whole create back if any
+        # of the four values is blank.
+        if ai_context:
+            content_data["ai_context"] = ai_context
+
         # Get field definitions to properly format field values
         try:
             # Use cached field mappings for performance
@@ -602,6 +642,11 @@ class GenericObjectTools(BaseTool):
             # Process all arguments and map them to OpenPages fields
             for arg_name, arg_value in arguments.items():
                 # Skip special fields that are handled separately
+                # AI auditing arguments are consumed by the handler, not mapped
+                # onto fields; guard here too so a caller passing the raw dict
+                # cannot make us look up a field named 'update_rationale'.
+                if arg_name in AI_AUDIT_ARGUMENTS:
+                    continue
                 if arg_name in ['name', 'primaryParentId', 'primaryParentType', 'primaryParentName', 'title', 'description', 'id', 'path', 'operation']:
                     continue
                 
@@ -795,16 +840,24 @@ class GenericObjectTools(BaseTool):
                 return [TextContent(type="text", text=f"Error: {self.display_name} with name '{name}' already exists. Use operation='update' or provide 'id'/'path' to update it.")]
             return [TextContent(type="text", text=f"Error creating {self.display_name.lower()}: {str(e)}")]
     
-    async def _perform_update(self, object_id: str, name: str, arguments: Dict[str, Any], auth_override: Optional[str] = None) -> List[TextContent]:
+    async def _perform_update(
+        self,
+        object_id: str,
+        name: str,
+        arguments: Dict[str, Any],
+        auth_override: Optional[str] = None,
+        ai_context: Optional[AiContext] = None,
+    ) -> List[TextContent]:
         """
         Perform update operation
-        
+
         Args:
             object_id: Resource ID or path of the object to update
             name: Name of the object
             arguments: Tool arguments
             auth_override: Optional auth header override for per-request auth
-            
+            ai_context: Optional resolved AI provenance object for the REST payload
+
         Returns:
             List of text content with updated object information
         """
@@ -826,7 +879,13 @@ class GenericObjectTools(BaseTool):
             "fields": [],
             "type_definition_id": self.type_id
         }
-        
+
+        # AI provenance for the audit trail. Already validated as complete by
+        # ai_audit.build_ai_context — OpenPages rolls the whole update back if any
+        # of the four values is blank.
+        if ai_context:
+            content_data["ai_context"] = ai_context
+
         # Add optional fields if provided
         if name:
             content_data["name"] = name
@@ -843,6 +902,9 @@ class GenericObjectTools(BaseTool):
             # Process all arguments and map them to OpenPages fields
             for arg_name, arg_value in arguments.items():
                 # Skip special fields that are handled separately
+                # See the matching guard in _perform_insert.
+                if arg_name in AI_AUDIT_ARGUMENTS:
+                    continue
                 if arg_name in ['name', 'title', 'description', 'id', 'path', 'operation', 'primaryParentId', 'primaryParentType', 'primaryParentName']:
                     continue
                 
@@ -986,6 +1048,14 @@ class GenericObjectTools(BaseTool):
                     return [TextContent(type="text", text=f"Error: Failed to update {self.display_name.lower()} (no resource ID returned)")]
             else:
                 logger.info(f"No field updates needed for {self.display_name.lower()} {object_id}, skipping update call")
+                if ai_context:
+                    # Expected, not a fault: no object change means there is
+                    # nothing for OpenPages to attribute to the AI. Logged so
+                    # "I sent a rationale but got no audit entry" is diagnosable.
+                    logger.info(
+                        f"AI context supplied but no field changed on {object_id}; "
+                        f"no AI audit record will be created"
+                    )
                 # Use the provided object_id as the resource_id for associations
                 updated_resource_id = object_id
             
@@ -1040,7 +1110,9 @@ class GenericObjectTools(BaseTool):
             # If update fails because object doesn't exist, try insert as fallback
             if "not found" in str(e).lower() or "does not exist" in str(e).lower():
                 logger.info(f"Object not found for update, falling back to insert")
-                return await self._perform_insert(name, arguments, auth_override=auth_override)
+                return await self._perform_insert(
+                    name, arguments, auth_override=auth_override, ai_context=ai_context
+                )
             return [TextContent(type="text", text=f"Error updating {self.display_name.lower()}: {str(e)}")]
     
     @log_method_call(log_args=True, level=logging.DEBUG)
@@ -1213,20 +1285,24 @@ class GenericObjectTools(BaseTool):
             query += f" AND [Created By] = '{created_by_escaped}'"
         
         if creation_date_from:
-            query += f" AND [Creation Date] >= '{validate_date_param(creation_date_from, 'creation_date_from')}'"
-
+            validated = validate_date_param(creation_date_from, "creation_date_from")
+            query += f" AND [Creation Date] >= '{validated}'"
+        
         if creation_date_to:
-            query += f" AND [Creation Date] <= '{validate_date_param(creation_date_to, 'creation_date_to')}'"
-
+            validated = validate_date_param(creation_date_to, "creation_date_to")
+            query += f" AND [Creation Date] <= '{validated}'"
+        
         if last_modified_by_filter:
             last_modified_by_escaped = last_modified_by_filter.replace("'", "''")
             query += f" AND [Last Modified By] = '{last_modified_by_escaped}'"
-
+        
         if last_modification_date_from:
-            query += f" AND [Last Modification Date] >= '{validate_date_param(last_modification_date_from, 'last_modification_date_from')}'"
-
+            validated = validate_date_param(last_modification_date_from, "last_modification_date_from")
+            query += f" AND [Last Modification Date] >= '{validated}'"
+        
         if last_modification_date_to:
-            query += f" AND [Last Modification Date] <= '{validate_date_param(last_modification_date_to, 'last_modification_date_to')}'"
+            validated = validate_date_param(last_modification_date_to, "last_modification_date_to")
+            query += f" AND [Last Modification Date] <= '{validated}'"
         
         if location_filter:
             location_escaped = location_filter.replace('*', '%').replace("'", "''")
@@ -1326,40 +1402,27 @@ class GenericObjectTools(BaseTool):
         # Add sorting with multiple fields
         sort_clauses = []
         for sort_item in sort_fields:
-            field = sort_item['field']
-            order = sort_item['order']
-
-            # Allowlist: order must be exactly ASC or DESC (case-insensitive)
-            order_upper = str(order).strip().upper()
-            if order_upper not in ("ASC", "DESC"):
-                raise ValueError(
-                    f"Invalid sort order '{order}': must be 'ASC' or 'DESC'"
-                )
-
-            # Sanitize field: strip any bracket characters to prevent injection
-            # into the [field] wrapper added below.  All subsequent logic MUST
-            # use this sanitized `field` variable — never the raw sort_item['field'].
-            raw_field = str(field)
-            field = re.sub(r"[\[\]]", "", raw_field)
-
-            # Handle field names with group information in brackets.
-            # Re-detect brackets on the *raw* input to decide the format, but
-            # build the query using only the already-sanitized `field` value.
-            if '[' in raw_field and raw_field.endswith(']'):
-                field_name = raw_field.split('[')[0].strip()
-                # Strip any brackets from the extracted group name as well.
-                group_name = re.sub(r"[\[\]]", "", raw_field[raw_field.find('[')+1:raw_field.find(']')])
-                field_name = re.sub(r"[\[\]]", "", field_name)
+            field = sort_item.get('field', 'Name')
+            order_raw = sort_item.get('order', 'ASC')
+            order = str(order_raw).strip().upper()
+            if order not in ("ASC", "DESC"):
+                raise ValueError(f"Invalid sort order '{order_raw}': must be ASC or DESC")
+            
+            # Handle field names with group information in brackets
+            if isinstance(field, str) and '[' in field and field.endswith(']'):
+                field_name = field.split('[')[0].strip().replace(']', '').replace('[', '')
+                group_name = field[field.find('[')+1:field.find(']')].replace(']', '').replace('[', '')
                 full_field_name = f"{group_name}:{field_name}"
-
+                
                 # Check if this field exists in field_mapping
                 if full_field_name in field_mapping:
-                    sort_clauses.append(f"{field_mapping[full_field_name]} {order_upper}")
+                    sort_clauses.append(f"{field_mapping[full_field_name]} {order}")
                 else:
                     # Use the full field name with group prefix
-                    sort_clauses.append(f"[{full_field_name}] {order_upper}")
+                    sort_clauses.append(f"[{full_field_name}] {order}")
             else:
-                sort_clauses.append(f"[{field}] {order_upper}")
+                sanitized_field = str(field).replace(']', '').replace('[', '').strip()
+                sort_clauses.append(f"[{sanitized_field}] {order}")
                 
         query += f" ORDER BY {', '.join(sort_clauses)}" if sort_clauses else ""
         
@@ -1401,7 +1464,12 @@ class GenericObjectTools(BaseTool):
     
     
     @log_method_call(log_args=True, level=logging.DEBUG)
-    async def delete_object(self, arguments: Dict[str, Any], auth_override: Optional[str] = None) -> List[TextContent]:
+    async def delete_object(
+        self,
+        arguments: Dict[str, Any],
+        auth_override: Optional[str] = None,
+        ai_context: Optional[AiContext] = None,
+    ) -> List[TextContent]:
         """
         Delete an existing object in OpenPages
         
@@ -1409,6 +1477,10 @@ class GenericObjectTools(BaseTool):
             arguments: Tool arguments
                 - resource_id: Resource ID of the object to delete
                 - path: Path of the object including the name (i.e. /High Oaks Bank/Africa and Middle East/Test Object #1)
+            auth_override: Optional auth header override for per-request auth
+            ai_context: Optional resolved AI provenance object (see mcp/ai_audit.py).
+                Passed to the DELETE request so OpenPages records who deleted the
+                object and why.
                 
         Returns:
             List of text content with deletion confirmation
@@ -1446,7 +1518,9 @@ class GenericObjectTools(BaseTool):
             
             # Delete the object
             logger.info(f"Deleting {self.display_name.lower()} with ID: {object_id}")
-            result = await self.client.delete_content(object_id, auth_override=auth_override)
+            result = await self.client.delete_content(
+                object_id, auth_override=auth_override, ai_context=ai_context
+            )
             
             # Prepare response data
             response_data = {
@@ -1849,5 +1923,32 @@ class GenericObjectTools(BaseTool):
             logger.error(f"Error removing associations from {source_id}: {e}")
             return [TextContent(type="text", text=f"Error removing associations: {str(e)}")]
 
+    @log_method_call(log_args=True, level=logging.DEBUG)
+    async def trigger_rules(
+        self,
+        arguments: Dict[str, Any],
+        auth_override: Optional[str] = None,
+    ) -> List[TextContent]:
+        """
+        Trigger rules engine on an object.
 
-# Made with Bob
+        Args:
+            arguments: Tool arguments containing object_id and optional object_type
+            auth_override: Optional per-request auth header
+
+        Returns:
+            List with TextContent response
+        """
+        object_id = arguments.get("object_id") or arguments.get("resource_id") or arguments.get("id")
+        if not object_id:
+            raise ValueError("object_id is required to trigger rules")
+        object_type = arguments.get("object_type", self.type_id)
+
+        try:
+            result = await self.client.trigger_rules(
+                str(object_id), object_type=object_type, auth_override=auth_override
+            )
+            return [TextContent(type="text", text=json.dumps(result, indent=2))]
+        except Exception as e:
+            logger.error(f"Error in trigger_rules: {e}")
+            raise

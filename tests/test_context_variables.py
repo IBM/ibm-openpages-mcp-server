@@ -11,6 +11,7 @@ from src.app.mcp.context import (
     ContextVariables,
     extract_context_from_arguments,
     build_context_schema,
+    build_full_context_schema,
     ALLOWED_CONTEXT_VARIABLES
 )
 
@@ -158,25 +159,34 @@ class TestExtractContextFromArguments:
 
 
 class TestBuildContextSchema:
-    """Test the build_context_schema function"""
+    """Test the build_context_schema and build_full_context_schema functions"""
     
-    def test_schema_structure(self):
-        """Test that schema has correct structure"""
+    def test_auth_schema_structure(self):
+        """Test that build_context_schema includes auth variables"""
         schema = build_context_schema()
-        
+        assert isinstance(schema, dict)
+        assert "op_auth_header" in schema
+        assert "op_auth_ticket" in schema
+        assert schema["op_auth_header"]["type"] == "string"
+
+    def test_full_schema_structure(self):
+        """Test that build_full_context_schema has all allowed variables"""
+        schema = build_full_context_schema()
         assert isinstance(schema, dict)
         assert len(schema) == len(ALLOWED_CONTEXT_VARIABLES)
         
         # Check all allowed variables are in schema
         for var in ALLOWED_CONTEXT_VARIABLES:
             assert var in schema
-            assert "type" in schema[var]
             assert "description" in schema[var]
-            assert schema[var]["type"] == "string"
+            if var == "op_errors":
+                assert "anyOf" in schema[var]
+            else:
+                assert schema[var]["type"] == "string"
     
     def test_schema_descriptions(self):
         """Test that all schema entries have meaningful descriptions"""
-        schema = build_context_schema()
+        schema = build_full_context_schema()
         
         for var, props in schema.items():
             assert len(props["description"]) > 10  # Meaningful description
@@ -186,6 +196,7 @@ class TestBuildContextSchema:
                    "view" in props["description"].lower() or \
                    "url" in props["description"].lower() or \
                    "workflow" in props["description"].lower() or \
+                   "errors" in props["description"].lower() or \
                    "auth" in props["description"].lower()
 
 
@@ -207,14 +218,15 @@ class TestAllowedContextVariables:
             "op_object_name",
             "op_workflow_stage",
             "op_auth_header",
-            "op_auth_ticket"
+            "op_auth_ticket",
+            "op_errors",
         }
 
         assert ALLOWED_CONTEXT_VARIABLES == required_vars
 
     def test_no_extra_variables(self):
         """Test that no extra variables are defined"""
-        assert len(ALLOWED_CONTEXT_VARIABLES) == 13
+        assert len(ALLOWED_CONTEXT_VARIABLES) == 14
 
 
 # Made with Bob

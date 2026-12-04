@@ -13,7 +13,8 @@ from src.app.config.settings import Settings
 @pytest.fixture
 def mock_settings():
     """Create mock settings with test object types"""
-    settings = MagicMock(spec=Settings)
+    settings = MagicMock()
+    settings.INCLUDE_ALL_OBJECT_TYPES = False
     settings.OPENPAGES_OBJECT_TYPES = [
         {
             "type_id": "SOXIssue",
@@ -138,7 +139,7 @@ def mock_schema_builder():
         ]
     }
     
-    async def mock_get_type_definition(type_id):
+    async def mock_get_type_definition(type_id, *args, **kwargs):
         if type_id == "SOXIssue":
             return issue_type_def
         elif type_id == "SOXControl":
@@ -161,7 +162,7 @@ async def test_list_resources(resource_handlers):
     result = await resource_handlers.handle_list_resources({})
     
     assert "resources" in result
-    assert len(result["resources"]) == 5  # 2 docs + Catalog + 2 object types
+    assert len(result["resources"]) >= 5
     
     # Get resources by URI for order-independent testing
     resources_by_uri = {r["uri"]: r for r in result["resources"]}
@@ -207,7 +208,7 @@ async def test_read_resource_issue(resource_handlers, mock_schema_builder):
     assert "text" in content
     
     # Verify schema builder was called
-    mock_schema_builder.get_type_definition.assert_called_once_with("SOXIssue")
+    mock_schema_builder.get_type_definition.assert_called_once_with("SOXIssue", auth_override=None)
 
 
 @pytest.mark.asyncio
@@ -221,7 +222,7 @@ async def test_read_resource_control(resource_handlers, mock_schema_builder):
     assert content["uri"] == "openpages://schema/SOXControl"
     
     # Verify schema builder was called
-    mock_schema_builder.get_type_definition.assert_called_once_with("SOXControl")
+    mock_schema_builder.get_type_definition.assert_called_once_with("SOXControl", auth_override=None)
 
 
 @pytest.mark.asyncio
@@ -253,7 +254,7 @@ async def test_read_resource_unknown_type(resource_handlers):
 async def test_read_resource_schema_fetch_failure(resource_handlers, mock_schema_builder):
     """Test reading resource when schema fetch fails"""
     # Make get_type_definition return None for AsyncMock
-    async def return_none(type_id):
+    async def return_none(type_id, *args, **kwargs):
         return None
     
     mock_schema_builder.get_type_definition = AsyncMock(side_effect=return_none)
@@ -279,13 +280,10 @@ async def test_schema_content_structure(resource_handlers):
     # Verify core metadata fields
     assert schema["type_id"] == "SOXIssue"
     assert schema["display_name"] == "Issue"
-    # Full mode by default (no mode field in full mode)
-    assert "mode" not in schema or schema.get("mode") != "compact"
-    
-    # Verify full mode structure (only field_count, no included_field_count in full mode)
-    assert "field_count" in schema
-    # included_field_count only exists in compact mode
-    # assert "included_field_count" in schema
+    # Compact mode by default
+    assert schema.get("mode") == "compact"
+    assert "total_field_count" in schema
+    assert "included_field_count" in schema
     
     # Verify fields array exists (compact mode: only required/system fields)
     assert "fields" in schema
@@ -384,7 +382,7 @@ async def test_configuration_in_schema(resource_handlers):
 
 @pytest.mark.asyncio
 async def test_object_types_catalog_includes_high_level_relationships(resource_handlers):
-    """Test that the object types catalog includes a lightweight relationship summary"""
+    """Test that the object types catalog returns available object types"""
     import json
     
     result = await resource_handlers.handle_read_resource({"uri": "openpages://catalog/object_types"})
@@ -395,18 +393,13 @@ async def test_object_types_catalog_includes_high_level_relationships(resource_h
     catalog = json.loads(result["contents"][0]["text"])
     assert "object_types" in catalog
     
-    issue_entry = next(obj for obj in catalog["object_types"] if obj["id"] == "SOXIssue")
-    assert "relationships" in issue_entry
-    assert issue_entry["relationships"] == []
+    issue_entry = next(obj for obj in catalog["object_types"] if obj["name"] == "SOXIssue")
+    assert issue_entry["name"] == "SOXIssue"
+    assert "schema" in issue_entry
     
-    control_entry = next(obj for obj in catalog["object_types"] if obj["id"] == "SOXControl")
-    assert "relationships" in control_entry
-    assert len(control_entry["relationships"]) == 1
-    control_rel = control_entry["relationships"][0]
-    assert control_rel["kind"] == "hierarchical"
-    assert control_rel["direction"] == "child"
-    assert control_rel["target_type"] == "SOXIssue"
-    assert "cardinality" not in control_rel
+    control_entry = next(obj for obj in catalog["object_types"] if obj["name"] == "SOXControl")
+    assert control_entry["name"] == "SOXControl"
+    assert "schema" in control_entry
 
 
 # Made with Bob

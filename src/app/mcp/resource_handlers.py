@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Resource Handlers Module
 
@@ -35,14 +48,16 @@ Performance Considerations:
 - LRU eviction happens within lock but is O(1) with OrderedDict
 """
 
+import json
+import asyncio
 import logging
 import time
-import asyncio
-from typing import Dict, Any, List, Optional, Set
 from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Set
 
-from src.app.observability.logger import get_logger, log_method_call
 from src.app.mcp.docs.documentation_resources import DocumentationResources
+from src.app.mcp.schema_builder import is_title_required
+from src.app.observability.logger import get_logger, log_method_call
 
 logger = get_logger(__name__)
 
@@ -56,13 +71,14 @@ class ResourceHandlers:
     need to understand the data model.
     """
     
-    def __init__(self, schema_builder, settings):
+    def __init__(self, schema_builder, settings, skill_registry=None, auth_service=None):
         """
         Initialize resource handlers with formatted schema cache
         
         Args:
             schema_builder: SchemaBuilder instance for fetching type definitions
             settings: Settings object with OPENPAGES_OBJECT_TYPES configuration
+            auth_service: Optional AuthService for resolving server credentials (CPD deployments)
         
         Cache Configuration:
             - max_size: Maximum number of formatted schemas to cache (default: 200)
@@ -76,6 +92,8 @@ class ResourceHandlers:
         """
         self.schema_builder = schema_builder
         self.settings = settings
+        self.auth_service = auth_service
+        self.skill_registry = skill_registry
         
         # Formatted schema cache: {cache_key: {"content": str, "timestamp": float}}
         # Cache key format: "{type_id}"
@@ -100,6 +118,9 @@ class ResourceHandlers:
         # Cache for configured type IDs (to avoid repeated API calls)
         self._configured_types_cache: Optional[set] = None
         self._configured_types_cache_lock = asyncio.Lock()
+        
+        # Lock for thread-safe schema cache operations
+        self._schema_cache_lock = asyncio.Lock()
         
         logger.info(f"ResourceHandlers initialized with formatted schema cache (max_size={self._schema_cache_max_size}, ttl={self._schema_cache_ttl}s)")
     
@@ -137,6 +158,47 @@ class ResourceHandlers:
             "mimeType": "application/json"
         })
         logger.debug("Added query syntax documentation resource")
+
+        resources.append({
+            "uri": "openpages://workflow/schema/definitions",
+            "name": "Workflow Definition Response Schema",
+            "description": (
+                "Response schema for the get_workflow_definitions tool. "
+                "Describes every field returned in a workflow definition: "
+                "stages (activities), transitions, conditions, and actions with their types and allowed values. "
+                "Read this before calling get_workflow_definitions so you know what fields to expect."
+            ),
+            "mimeType": "application/json"
+        })
+        logger.debug("Added workflow definition schema resource")
+
+        resources.append({
+            "uri": "openpages://workflow/schema/instances",
+            "name": "Workflow Instance Response Schema",
+            "description": (
+                "Response schema for the get_workflow_instances tool. "
+                "Describes the base fields present on every instance (id, status, criticality, due_date, "
+                "assignees, process_start_date, process_due_date, grc_object, workflow) "
+                "and the three optional enrichment blocks included when the matching flag is set: "
+                "available_transitions (show_available_transitions=true), "
+                "history (show_history=true), and events (show_events=true). "
+                "Each element of the search result activity_instances[] array has the same base shape."
+            ),
+            "mimeType": "application/json"
+        })
+        logger.debug("Added workflow instance schema resource")
+
+        resources.append({
+            "uri": "openpages://docs/workflow_guide",
+            "name": "Workflow Query Guide",
+            "description": (
+                "Step-by-step guide for the two workflow tools (get_workflow_definitions, get_workflow_instances). "
+                "Covers: current-user defaulting, stage filtering, single-instance enrichment (show_history, "
+                "show_events, show_available_transitions), completed-instance lookup, and common mistakes."
+            ),
+            "mimeType": "application/json"
+        })
+        logger.debug("Added workflow query guide documentation resource")
         
         # Add the object types catalog resource (basic info only)
         resources.append({
@@ -155,6 +217,20 @@ class ResourceHandlers:
             "mimeType": "application/json"
         })
         logger.debug("Added object relationships catalog resource")
+
+        # Add the skills catalog resource (only if skills are available)
+        if self.skill_registry and self.skill_registry.enabled:
+            resources.append({
+                "uri": "openpages://catalog/skills",
+                "name": "GRC Skills Catalog",
+                "description": (
+                    "Catalog of GRC agent playbooks available on this server. "
+                    "Each skill is a step-by-step guide for completing a multi-step GRC job "
+                    "using the existing tools. Read individual skills at openpages://skills/<name>."
+                ),
+                "mimeType": "application/json"
+            })
+            logger.debug("Added skills catalog resource")
         
         # Create a resource for each object type
         if self.settings.INCLUDE_ALL_OBJECT_TYPES:
@@ -293,6 +369,40 @@ class ResourceHandlers:
                     "text": DocumentationResources.format_as_minified_json(query_guide)
                 }]
             }
+
+        if uri == "openpages://docs/workflow_guide":
+            logger.debug("Returning workflow query guide documentation")
+            workflow_guide = DocumentationResources.get_workflow_guide()
+            return {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": DocumentationResources.format_as_minified_json(workflow_guide)
+                }]
+            }
+
+        if uri == "openpages://workflow/schema/definitions":
+            logger.debug("Returning workflow definition schema from REST endpoint")
+            schema = await self._get_workflow_definition_schema_cached()
+            return {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": schema
+                }]
+            }
+
+        if uri == "openpages://workflow/schema/instances":
+            logger.debug("Returning workflow instance schema from REST endpoint")
+            schema = await self._get_workflow_instance_schema_cached()
+            return {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": schema
+                }]
+            }
+
         
         # Handle catalog resources
         if uri == "openpages://catalog/object_types":
@@ -321,6 +431,74 @@ class ResourceHandlers:
                 ]
             }
         
+        # Handle skills catalog resource
+        if uri == "openpages://catalog/skills":
+            logger.debug("Returning skills catalog resource")
+            if not self.skill_registry or not self.skill_registry.enabled:
+                return {
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "text/plain",
+                        "text": "No skills are available on this server."
+                    }]
+                }
+            import json as _json
+            catalog = self.skill_registry.get_catalog()
+            return {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": _json.dumps({"skills": catalog}, separators=(",", ":"))
+                }]
+            }
+
+        # Handle individual skill resource: openpages://skills/<name>
+        # and reference files: openpages://skills/<name>/references/<file>
+        if uri.startswith("openpages://skills/"):
+            remainder = uri[len("openpages://skills/"):]
+            parts = remainder.split("/")
+
+            if not self.skill_registry or not self.skill_registry.enabled:
+                raise ValueError("Skills are not available on this server.")
+
+            skill_name = parts[0] if parts else ""
+            if not skill_name:
+                raise ValueError("Missing skill name in URI. Expected: openpages://skills/<name>")
+
+            # Reference file: openpages://skills/<name>/references/<filename>
+            if len(parts) >= 3 and parts[1] == "references":
+                filename = parts[2]
+                content = self.skill_registry.get_reference(skill_name, filename)
+                if content is None:
+                    raise ValueError(
+                        f"Reference '{filename}' not found for skill '{skill_name}'. "
+                        f"Available: {', '.join(self.skill_registry.list_reference_files(skill_name)) or 'none'}"
+                    )
+                return {
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "text/markdown",
+                        "text": content
+                    }]
+                }
+
+            # Main skill file: openpages://skills/<name>
+            content = self.skill_registry.get_skill(skill_name)
+            if content is None:
+                catalog = self.skill_registry.get_catalog()
+                available = [e["name"] for e in catalog]
+                raise ValueError(
+                    f"Skill '{skill_name}' not found. "
+                    f"Available skills: {', '.join(available) or 'none'}"
+                )
+            return {
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": content
+                }]
+            }
+
         # Parse the URI to extract the type_id
         # Expected format: openpages://schema/{type_id}
         # Note: Some clients may incorrectly append query params to URI (e.g., ?mode=full)
@@ -337,8 +515,14 @@ class ResourceHandlers:
             type_id = type_id.split("?")[0]
             logger.debug(f"Stripped query parameters from URI, extracted type_id: {type_id}")
         
-        # Check formatted schema cache first
-        cache_key = type_id
+        # Resolve mode: params dict takes precedence, default to "compact"
+        mode = params.get("mode", "compact")
+        if mode not in ("compact", "full", "minimal"):
+            logger.warning(f"Unknown schema mode '{mode}', falling back to 'compact'")
+            mode = "compact"
+        
+        # Per-mode cache key keeps compact and full entries independent
+        cache_key = f"{type_id}:{mode}"
         cached_schema = await self._get_cached_schema(cache_key)
         if cached_schema:
             async with self._schema_cache_lock:
@@ -350,6 +534,7 @@ class ResourceHandlers:
             formatted_text = cached_schema
         else:
             async with self._schema_cache_lock:
+                self._schema_cache_misses += 1
                 hit_rate = self._get_schema_cache_hit_rate()
             logger.debug(f"Cache miss for {cache_key}, building schema (hit rate: {hit_rate:.1f}%)")
             
@@ -381,24 +566,39 @@ class ResourceHandlers:
                 logger.error(f"Object type not found in configuration: {type_id}")
                 raise ValueError(f"Object type not found: {type_id}")
             
-            # Fetch the type definition from OpenPages (this has its own cache)
+            # Fetch the type definition; resolve server credentials for CPD deployments.
             logger.debug(f"Fetching type definition for {type_id}")
-            type_def = await self.schema_builder.get_type_definition(type_id)
+            _type_def_auth: Optional[str] = None
+            if self.auth_service is not None:
+                try:
+                    _scp = self.auth_service.make_server_credential_provider()
+                    _tok = await _scp.resolve()
+                    _type_def_auth = _tok or None
+                except Exception as _auth_err:
+                    logger.debug("Could not resolve auth for get_type_definition: %s", _auth_err)
+            type_def = await self.schema_builder.get_type_definition(type_id, auth_override=_type_def_auth)
             
             if not type_def:
                 error_msg = f"Failed to fetch type definition for {type_id}. This could be due to: 1) The type does not exist in OpenPages, 2) Authentication/permission issues, 3) Network connectivity problems. Please check the server logs for more details."
                 logger.error(error_msg)
                 raise RuntimeError(error_msg)
             
-            # Build the full schema resource content
-            schema_content = await self._build_schema_content(type_id, type_def, obj_config)
-            logger.info(f"Built full schema for {type_id}")
+            # Dispatch to the appropriate schema builder based on mode
+            if mode == "compact":
+                schema_content = await self._build_compact_schema_content(type_id, type_def, obj_config)
+                logger.info(f"Built compact schema for {type_id}")
+            elif mode == "minimal":
+                schema_content = await self._build_minimal_schema_content(type_id, type_def, obj_config)
+                logger.info(f"Built minimal schema for {type_id}")
+            else:  # "full"
+                schema_content = await self._build_schema_content(type_id, type_def, obj_config)
+                logger.info(f"Built full schema for {type_id}")
             
             # Use minified JSON for AI agent consumption (25% size reduction)
             # AI agents parse JSON programmatically and don't need human-readable formatting
             formatted_text = self._format_schema_as_json(schema_content, minify=True)
             
-            # Cache the formatted schema
+            # Cache the formatted schema under the per-mode key
             await self._add_to_schema_cache(cache_key, formatted_text)
             async with self._schema_cache_lock:
                 cache_size = len(self._schema_cache)
@@ -415,7 +615,7 @@ class ResourceHandlers:
             ]
         }
         
-        logger.info(f"Successfully returned full schema for {type_id}", extra_fields={
+        logger.info(f"Successfully returned {mode} schema for {type_id}", extra_fields={
             "type_id": type_id,
             "uri": uri,
             "response_size": len(formatted_text),
@@ -451,6 +651,9 @@ class ResourceHandlers:
         
         # Extract field definitions
         field_definitions = type_def.get("field_definitions", [])
+
+        # Use the shared helper to determine whether Title is required for this type
+        title_is_required = is_title_required(type_def)
         
         # Get set of configured type IDs for filtering relationship fields
         configured_types = await self._get_configured_type_ids()
@@ -534,12 +737,19 @@ class ResourceHandlers:
             if not description:
                 description = field.get("localized_guidance", "")
             
+            # For the Title field, defer to the type-level is_title_required flag
+            # rather than field_definitions.required, which may be misleadingly false
+            if field_name == "Title":
+                field_required = title_is_required
+            else:
+                field_required = field.get("required", False)
+
             field_info = {
                 "name": field_name,
                 "label": field.get("localized_label", field_name),
                 "data_type": data_type,
                 "description": description,
-                "required": field.get("required", False),
+                "required": field_required,
                 "read_only": field.get("read_only", False)
             }
             
@@ -646,8 +856,20 @@ class ResourceHandlers:
             # Cache miss or expired - fetch from API (still holding lock)
             logger.info("Fetching all object types from OpenPages API")
             try:
+                # Resolve server credentials for CPD deployments (no-op for others).
+                auth_override: Optional[str] = None
+                if self.auth_service is not None:
+                    try:
+                        provider = self.auth_service.make_server_credential_provider()
+                        token = await provider.resolve()
+                        auth_override = token or None
+                    except Exception as _auth_err:
+                        logger.debug("Could not resolve auth for _get_all_object_types_cached: %s", _auth_err)
+
                 # Try to fetch with associations for optimization
-                types_response = await self.schema_builder.client.get_all_object_types(include_associations=True)
+                types_response = await self.schema_builder.client.get_all_object_types(
+                    include_associations=True, auth_override=auth_override
+                )
                 
                 # Check if we got the optimized response with associations
                 if isinstance(types_response, dict) and 'types' in types_response:
@@ -772,14 +994,12 @@ class ResourceHandlers:
         """
         relationships = []
         
-        # Get set of configured type IDs for filtering, populating the cache on
-        # first call.  The lock ensures only one coroutine calls the OpenPages API
-        # even when multiple requests arrive concurrently before the cache is warm.
+        # Get set of configured type IDs for filtering
         if configured_types is None:
-            async with self._configured_types_cache_lock:
-                if self._configured_types_cache is None:
-                    self._configured_types_cache = await self._get_configured_type_ids()
-                    logger.debug(f"Cached {len(self._configured_types_cache)} configured type IDs for relationship filtering")
+            # Use cached configured types if available, otherwise fetch and cache
+            if self._configured_types_cache is None:
+                self._configured_types_cache = await self._get_configured_type_ids()
+                logger.debug(f"Cached {len(self._configured_types_cache)} configured type IDs for relationship filtering")
             configured_types = self._configured_types_cache
         
         # Get associations from type definition (it's a flat array)
@@ -833,7 +1053,7 @@ class ResourceHandlers:
         
         logger.debug(f"Extracted {len(relationships)} hierarchical relationships for {type_id} (filtered to configured types)")
         return grouped
-    def _build_compact_schema_content(
+    async def _build_compact_schema_content(
         self,
         type_id: str,
         type_def: Dict[str, Any],
@@ -867,6 +1087,9 @@ class ResourceHandlers:
         
         # Extract field definitions
         field_definitions = type_def.get("field_definitions", [])
+
+        # Use the shared helper to determine whether Title is required for this type
+        title_is_required = is_title_required(type_def)
         
         # System fields that are always included
         system_fields = {"Resource ID", "Name", "Description", "Title", "Location"}
@@ -882,7 +1105,11 @@ class ResourceHandlers:
             
             field_count += 1
             is_system = field_name in system_fields
-            is_required = field.get("required", False)
+            # For the Title field, defer to the type-level is_title_required flag
+            if field_name == "Title":
+                is_required = title_is_required
+            else:
+                is_required = field.get("required", False)
             
             # Only include required or system fields in compact mode
             if is_required or is_system:
@@ -904,7 +1131,7 @@ class ResourceHandlers:
                 compact_fields.append(field_info)
         
         # Get hierarchical relationships (important for queries)
-        relationships = self._extract_hierarchical_relationships(type_def, type_id)
+        relationships = await self._extract_hierarchical_relationships(type_def, type_id)
         
         # Build compact schema
         schema_content = {
@@ -923,7 +1150,7 @@ class ResourceHandlers:
         
         return schema_content
     
-    def _build_minimal_schema_content(
+    async def _build_minimal_schema_content(
         self,
         type_id: str,
         type_def: Dict[str, Any],
@@ -990,7 +1217,7 @@ class ResourceHandlers:
             JSON string representation of the schema (minified by default)
         """
         import json
-        
+
         # Build query examples based on hierarchical relationships (grouped format)
         query_examples = {}
         hierarchical_rels = schema_content.get("hierarchical_relationships", {})
@@ -1031,13 +1258,13 @@ class ResourceHandlers:
     
     async def _build_object_types_catalog(self) -> str:
         """
-        Build a catalog of available object types with their labels
+        Build a catalog of available object types with labels and descriptions.
         
-        Uses cached type data from startup to include labels without additional API calls.
-        Labels provide user-friendly names that help AI agents understand object types.
+        Uses cached type data from startup to include labels and descriptions
+        without additional API calls.
         
         Returns:
-            JSON string containing catalog of object types with labels
+            JSON string containing catalog of object types with labels and descriptions
         """
         import json
         
@@ -1047,17 +1274,23 @@ class ResourceHandlers:
             "object_types": []
         }
         
-        # Build a map of type_id -> label from cached bulk data
-        label_map = {}
+        # Build a map of type_id -> label/description from cached bulk data
+        type_metadata_map = {}
         if self.schema_builder._types_with_associations:
             types_array = self.schema_builder._types_with_associations.get('types', [])
             for type_obj in types_array:
                 if isinstance(type_obj, dict):
                     type_name = type_obj.get('name')
+                    if not type_name:
+                        continue
+
                     # API returns 'localized_label' (with underscore), not 'localizedLabel'
                     label = type_obj.get('localized_label') or type_obj.get('label') or type_name
-                    if type_name:
-                        label_map[type_name] = label
+                    description = type_obj.get('description', '')
+                    type_metadata_map[type_name] = {
+                        "label": label,
+                        "description": description
+                    }
         
         for obj_config in self.settings.OPENPAGES_OBJECT_TYPES:
             type_id = obj_config.get("type_id")
@@ -1065,15 +1298,17 @@ class ResourceHandlers:
             if not type_id:
                 continue
             
-            # Get label from cached data, fallback to type_id
-            label = label_map.get(type_id, type_id)
+            metadata = type_metadata_map.get(type_id, {})
+            label = metadata.get("label", type_id)
+            description = metadata.get("description", "")
             
-            # Minimized catalog entry (token-efficient) with name, label, and schema
+            # Minimized catalog entry (token-efficient) with name, label, description, and schema
             # name = technical type ID, label = user-friendly name
             object_type_entry = {
                 "name": type_id,
                 "label": label,
-                "schema": f"openpages://schema/{type_id}"
+                "schema": f"openpages://schema/{type_id}",
+                "description": description
             }
             
             catalog["object_types"].append(object_type_entry)
@@ -1287,15 +1522,15 @@ class ResourceHandlers:
             Cached formatted schema string or None if not found/expired
         """
         async with self._schema_cache_lock:
-            # If currently rebuilding, return None so the caller falls through to
-            # rebuild.  This is not a cache miss — the schema exists, it is just
-            # temporarily unavailable — so we do NOT increment the miss counter here.
-            if cache_key in self._schema_rebuilding:
+            # If currently rebuilding, return None to force wait/retry.
+            # _schema_rebuilding contains bare type_id values; cache_key is
+            # "{type_id}:{mode}", so extract the prefix for the membership check.
+            type_id = cache_key.split(":")[0]
+            if type_id in self._schema_rebuilding:
                 logger.debug(f"Schema {cache_key} is being rebuilt, skipping cache")
                 return None
             
             if cache_key not in self._schema_cache:
-                self._schema_cache_misses += 1
                 return None
             
             cached_entry = self._schema_cache[cache_key]
@@ -1305,7 +1540,6 @@ class ResourceHandlers:
                 # Expired - remove it
                 self._schema_cache.pop(cache_key, None)
                 logger.debug(f"Schema cache entry expired for {cache_key} (age: {cache_age:.1f}s)")
-                self._schema_cache_misses += 1
                 return None
             
             # Move to end (mark as recently used)
@@ -1364,6 +1598,72 @@ class ResourceHandlers:
                 "ttl_seconds": self._schema_cache_ttl
             }
 
-        
+
+    # ── Workflow schema helpers ───────────────────────────────────────────────
+
+    async def _get_workflow_definition_schema_cached(self) -> str:
+        """
+        Fetch and cache the workflow definition JSON Schema from the REST endpoint.
+        Backs: GET /v2/schema?schema_type=workflow_definition
+
+        Uses the same TTL-based cache as other schema resources so the endpoint
+        is only called once per cache window, even with concurrent requests.
+
+        Returns:
+            Minified JSON Schema string for workflow definitions
+        """
+        cache_key = "__workflow_definition_schema__"
+        cached = await self._get_cached_schema(cache_key)
+        if cached:
+            logger.debug("Cache HIT for workflow definition schema")
+            return cached
+
+        logger.debug("Cache miss for workflow definition schema, fetching from REST endpoint")
+        async with self._schema_cache_lock:
+            self._schema_cache_misses += 1
+
+        schema_dict = await self.schema_builder.client.get_workflow_definition_schema()
+        schema_text = json.dumps(schema_dict, separators=(",", ":"))
+
+        await self._add_to_schema_cache(cache_key, schema_text)
+        logger.info("Fetched and cached workflow definition schema")
+        return schema_text
+
+    async def _get_workflow_instance_schema_cached(self) -> str:
+        """
+        Fetch and cache the workflow instance JSON Schema from the REST endpoint.
+        Backs: GET /v2/schema?schema_type=workflow_instance
+
+        The schema root is WFActivityInstanceEnrichedType, which covers:
+          - Base instance fields (id, status, criticality, due_date, assignees,
+            process_start_date, process_due_date, grc_object, workflow)
+          - Optional enrichment blocks (available_transitions, history, events)
+            present when show_available_transitions / show_history / show_events
+            query params are set to true on GET /v2/workflows/instances/{id}
+
+        Each element of the search result activity_instances[] array has the
+        same base shape (the enrichment fields will simply be absent/null there).
+
+        Returns:
+            Minified JSON Schema string for workflow instances
+        """
+        cache_key = "__workflow_instance_schema__"
+        cached = await self._get_cached_schema(cache_key)
+        if cached:
+            logger.debug("Cache HIT for workflow instance schema")
+            return cached
+
+        logger.debug("Cache miss for workflow instance schema, fetching from REST endpoint")
+        async with self._schema_cache_lock:
+            self._schema_cache_misses += 1
+
+        schema_dict = await self.schema_builder.client.get_workflow_instance_schema()
+        schema_text = json.dumps(schema_dict, separators=(",", ":"))
+
+        await self._add_to_schema_cache(cache_key, schema_text)
+        logger.info("Fetched and cached workflow instance schema")
+        return schema_text
+
+
 # Made with Bob
 

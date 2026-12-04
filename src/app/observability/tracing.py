@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Distributed tracing module for GRC MCP Server
 Provides OpenTelemetry-based tracing for request tracking
@@ -523,3 +536,41 @@ def get_span_id() -> Optional[str]:
         except Exception:
             return None
     return None
+
+
+def record_context_error_attributes(
+    has_errors: bool,
+    error_count: int = 0,
+    span: Optional[Any] = None,
+) -> None:
+    """
+    Add span attributes describing whether the UI context contained errors.
+
+    The caller decides what counts as an error (see handle_get_context_tool), so
+    this layer has no knowledge of the op_errors format.
+
+    Sets:
+        ai.context.has_errors = True / False
+        ai.context.error_count = N (only when has_errors is True)
+
+    Args:
+        has_errors: Whether the context contained any errors
+        error_count: Number of errors; only recorded when has_errors is True
+        span: OpenTelemetry span (defaults to current span from context)
+    """
+    if not _tracing_enabled:
+        return
+
+    target_span = span if span is not None else current_span_var.get()
+    if target_span is None and TRACING_AVAILABLE and trace:
+        try:
+            target_span = trace.get_current_span()
+        except Exception:
+            target_span = None
+
+    if target_span is None:
+        return
+
+    _safe_set_attribute(target_span, "ai.context.has_errors", has_errors)
+    if has_errors:
+        _safe_set_attribute(target_span, "ai.context.error_count", error_count)
