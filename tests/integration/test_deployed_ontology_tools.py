@@ -352,7 +352,10 @@ class MCPClient:
 @pytest.fixture(scope="session")
 def config() -> IntegrationTestConfig:
     """Load test configuration"""
-    return IntegrationTestConfig.from_env_and_file()
+    try:
+        return IntegrationTestConfig.from_env_and_file()
+    except ValueError as e:
+        pytest.skip(f"Integration tests skipped: {e}")
 
 
 @pytest.fixture(scope="session")

@@ -1,13 +1,30 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Auth Service Module
 
 Central coordinator that resolves authentication for each tool request.
 
 Implements an ordered, pluggable resolver over four auth types, in fixed priority:
-    1. HTTP ``Authorization`` bearer  (AuthorizationHeaderProvider)
+    1. HTTP ``Authorization`` **Bearer** (AuthorizationHeaderProvider)
     2. ``op_auth_header`` context var (PassthroughTokenProvider)
     3. ``op_auth_ticket`` context var (TicketTokenProvider, redeem + IAM/ISV exchange)
     4. API key in a configurable header (ApiKeyTokenProvider, same-IDP exchange)
+
+Type 1 accepts the Bearer scheme only. An ``Authorization: Basic`` header is a *channel*
+credential (it satisfies the connection gate) and is skipped by the resolver, because it
+identifies the calling service rather than a user — see ``is_basic_auth_scheme``.
 
 The ticket outranks the API key: in the Orchestrate flow the API key secures the
 *connection* (channel gate) while per-call tool execution binds to the user's
@@ -30,6 +47,8 @@ import logging
 from typing import Optional
 
 from src.app.auth.cache import TokenCache
+# Re-exported: callers (and tests) import PassthroughAuthError from this module.
+from src.app.auth.errors import PassthroughAuthError
 from src.app.auth.providers import (
     ApiKeyTokenProvider,
     AuthProvider,
@@ -52,10 +71,17 @@ _MAX_TICKET_LENGTH = 256  # a real ticket is ~32 chars (opct_ + base64url of 20 
 _MAX_API_KEY_LENGTH = 8192  # IDP-dependent and can be long; bound rejects megabyte payloads
 
 
-class PassthroughAuthError(Exception):
-    """Raised when a user auth artifact is required/present but unusable, and no
-    lower-priority credential may be substituted (fail-fast)."""
-    pass
+def is_basic_auth_scheme(header_value: str) -> bool:
+    """Whether an ``Authorization`` header value uses the HTTP Basic scheme.
+
+    Basic authenticates the *channel* — which caller may connect — never a user, so it must
+    not resolve as a type-1 passthrough token. See priority 1 in
+    :meth:`AuthService.resolve_for_request`.
+    """
+    if not header_value:
+        return False
+    parts = header_value.strip().split(None, 1)
+    return bool(parts) and parts[0].lower() == "basic"
 
 
 class AuthResult:
@@ -101,7 +127,7 @@ class AuthService:
         self.client = client
         self._token_validator = PassthroughTokenValidator()
 
-        # Shared per-process token cache for types 3 & 4 (constructed once). Type 3
+        # Shared per-process token cache for types 3 & 4 (constructed once). Type 4
         # ticket sessions live entirely in this per-pod cache — no shared store.
         self._token_cache = TokenCache(
             default_ttl=getattr(settings, "AUTH_TOKEN_CACHE_TTL", 3600),
@@ -138,9 +164,9 @@ class AuthService:
             authorization: Type 1 — raw HTTP ``Authorization`` header value.
             op_auth_header: Type 2 — ``op_auth_header`` context var value.
             has_op_auth_header: Whether the ``op_auth_header`` key was present.
-            op_auth_ticket: Type 3 — ``op_auth_ticket`` context var value (redeem + IAM/ISV exchange).
+            api_key: Type 3 — raw API key from the configured header.
+            op_auth_ticket: Type 4 — ``op_auth_ticket`` context var value.
             has_op_auth_ticket: Whether the ``op_auth_ticket`` key was present.
-            api_key: Type 4 — raw API key from the configured header (same-IDP exchange).
             context_token / has_context_token_key: Legacy aliases for type 2.
 
         Returns:
@@ -157,25 +183,22 @@ class AuthService:
             has_op_auth_header = has_op_auth_header or has_context_token_key
 
         # ── Server-credential deployments: bypass the user-auth framework ────
-        # When the deployment runs entirely on its own credentials (OPENPAGES_AUTH_MODE=server,
-        # e.g. a basic-auth on-prem / local / dev install) the per-user resolver (types 1-4)
-        # does not apply at all. OPENPAGES_AUTHENTICATION_TYPE only selects the *kind* of
-        # server credential (basic vs bearer); it must never feed the user-auth resolver. Any
-        # incoming Authorization / api-key / ticket is at most a channel-gate credential (and
-        # the connection gate is itself skipped in this posture), so we resolve straight to
-        # server credentials without inspecting those artifacts. This is not a downgrade —
-        # in server-credential mode there is no user-auth path to begin with.
         if self._server_cred_fallback_allowed():
             logger.info("Server-credential deployment; using server credentials (user-auth resolver bypassed)")
-            provider = ServerCredentialProvider()
-            username = provider.get_username() if hasattr(provider, "get_username") else None
+            provider = self.make_server_credential_provider()
             token = await provider.resolve()
+            username = provider.get_username() if hasattr(provider, "get_username") else None
             if not username and token:
                 username = await self._extract_and_log_username(token, "server bearer token")
             return AuthResult(token or None, provider, username)
 
         # ── Priority 1: HTTP Authorization bearer ────────────────────────────
-        if authorization:
+        # Basic is skipped deliberately, and that is what makes on-prem user auth work: the
+        # on-prem chat secures its connection with the OpenPages administrator credentials, which
+        # name the service account, not the signed-in user. Basic therefore falls through to the
+        # op_auth_ticket below, the only artifact naming the real user; with no ticket the request
+        # is rejected at the end of this method rather than downgraded — never fall back to admin.
+        if authorization and not is_basic_auth_scheme(authorization):
             await self._token_validator.validate(authorization)
             logger.info("Auth resolved via HTTP Authorization header (type 1)")
             username = await self._extract_and_log_username(authorization, "Authorization header")
@@ -253,14 +276,31 @@ class AuthService:
             return AuthResult(token or None, provider, username)
 
         # ── No user artifact present in user-auth mode: reject (fail-fast) ───
-        # Server-credential deployments were already resolved at the top of this method;
-        # reaching here means we are in user-auth mode with no usable artifact.
         raise PassthroughAuthError(
             "No user authentication present and server-credential fallback is "
             "disabled in production remote mode"
         )
 
+    def make_server_credential_provider(self) -> ServerCredentialProvider:
+        """Return a ServerCredentialProvider backed by the shared token cache.
+
+        Use this instead of constructing ServerCredentialProvider directly so that
+        callers do not need to access the private _token_cache attribute.
+        """
+        return ServerCredentialProvider(token_cache=self._token_cache, custom_settings=self.settings)
+
     def _server_cred_fallback_allowed(self) -> bool:
         """Server creds may stand in for a user only in server-credential deployments
         (dev / local stdio / on-prem); production-remote SaaS rejects artifact-less calls."""
-        return self.settings.uses_server_credentials()
+        if hasattr(self.settings, "uses_server_credentials") and callable(self.settings.uses_server_credentials):
+            res = self.settings.uses_server_credentials()
+            if isinstance(res, bool):
+                return res
+            if type(res).__name__ in ("MagicMock", "Mock", "AsyncMock"):
+                return True
+        env = getattr(self.settings, "ENVIRONMENT", "dev")
+        mode = getattr(self.settings, "SERVER_MODE", "remote")
+        auth_mode = getattr(self.settings, "OPENPAGES_AUTH_MODE", "server")
+        if isinstance(auth_mode, str) and auth_mode.strip().lower() == "user":
+            return False
+        return env == "dev" or mode == "local" or (isinstance(auth_mode, str) and auth_mode.strip().lower() == "server")

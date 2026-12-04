@@ -99,11 +99,17 @@ class TestAuthServiceUsernameExtraction:
     @pytest.mark.asyncio
     async def test_auth_service_with_jwt_token(self):
         """Test AuthService extracts username from JWT token"""
+        import base64
+        import json
+        import time
+
         settings = Settings()
         auth_service = AuthService(settings)
         
-        # JWT token with sub claim
-        token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJqb2huLmRvZUBleGFtcGxlLmNvbSIsIm5hbWUiOiJKb2huIERvZSIsImlhdCI6MTUxNjIzOTAyMn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        # Valid JWT token with sub and exp claims
+        h = base64.urlsafe_b64encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode()).rstrip(b"=").decode()
+        p = base64.urlsafe_b64encode(json.dumps({"sub": "john.doe@example.com", "name": "John Doe", "exp": time.time() + 3600}).encode()).rstrip(b"=").decode()
+        token = f"{h}.{p}.fakesig"
         
         auth_result = await auth_service.resolve_for_request(context_token=token)
         
@@ -113,6 +119,7 @@ class TestAuthServiceUsernameExtraction:
     async def test_auth_service_with_basic_auth(self):
         """Test AuthService extracts username from basic auth"""
         settings = Settings()
+        settings.OPENPAGES_AUTH_MODE = "server"
         settings.OPENPAGES_AUTHENTICATION_TYPE = "basic"
         settings.OPENPAGES_USERNAME = "admin"
         settings.OPENPAGES_PASSWORD = "password"

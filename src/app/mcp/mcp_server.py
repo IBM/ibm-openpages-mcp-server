@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2025, 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 OpenPages MCP Server Implementation
 
@@ -8,24 +21,28 @@ controls, and other OpenPages objects.
 Refactored to use modular components for better maintainability.
 """
 
-import os
+import asyncio
 import json
 import logging
+import os
 import pathlib
-import asyncio
 import time
-from typing import Dict, Any, List, Literal, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from src.app.tools.generic_object_tools import GenericObjectTools
-from src.app.tools.query_tool import QueryTool
+from src.app.config.settings import Settings, settings
 from src.app.core.openpages_client import OpenPagesClient
-from src.app.config.settings import settings, Settings
-from src.app.mcp.schema_builder import SchemaBuilder
-from src.app.mcp.tool_handlers import ToolHandlers
-from src.app.mcp.resource_handlers import ResourceHandlers
+from src.app.mcp.ai_audit import build_ai_audit_schema
+from src.app.mcp.context import build_context_schema, build_full_context_schema
+from src.app.mcp.docs.documentation_resources import query_string_escaping_rule
 from src.app.mcp.prompt_handlers import PromptHandlers
 from src.app.mcp.request_processor import RequestProcessor
-from src.app.mcp.context import build_context_schema
+from src.app.mcp.resource_handlers import ResourceHandlers
+from src.app.mcp.schema_builder import SchemaBuilder
+from src.app.mcp.skills.skill_registry import SkillRegistry
+from src.app.mcp.tool_handlers import ToolHandlers
+from src.app.tools.generic_object_tools import GenericObjectTools
+from src.app.tools.query_tool import QueryTool
+from src.app.tools.workflow_tools import WorkflowTools
 from src.app.utils import build_tool_name
 
 # Version information
@@ -88,13 +105,24 @@ class MCPServer:
             raise RuntimeError(f"Failed to initialize OpenPages client: {e}")
         
         # Initialize modular components first (schema_builder needed by tools)
-        # Pass cache settings from configuration
         self.schema_builder = SchemaBuilder(
             self.client,
             max_cache_size=self.settings.SCHEMA_CACHE_MAX_SIZE,
             cache_ttl=self.settings.SCHEMA_CACHE_TTL
         )
         
+        # Initialize skill registry if enabled
+        if self.settings.SKILLS_ENABLED:
+            self.skill_registry = SkillRegistry(
+                self.settings.SKILLS_DIR,
+                max_file_size=self.settings.SKILLS_MAX_FILE_SIZE
+            )
+        else:
+            self.skill_registry = None
+
+        # Initialize workflow tools
+        self.workflow_tools = WorkflowTools(self.client)
+
         # Initialize tool modules
         try:
             self.object_tools = {}
@@ -102,7 +130,6 @@ class MCPServer:
                 obj_type = obj_config.get("type_id")
                 tool_prefix = obj_config.get("tool_prefix")
                 if obj_type and tool_prefix:
-                    # Pass schema_builder to enable caching
                     self.object_tools[tool_prefix] = GenericObjectTools(self.client, obj_config, self.schema_builder)
                     logger.debug(f"Initialized dynamic tool for {obj_type} with prefix {tool_prefix}")
             
@@ -120,15 +147,23 @@ class MCPServer:
         self.auth_service = AuthService(self.settings, self.client)
 
         # Initialize remaining modular components
-        # Pass self reference to ToolHandlers for schema loading capability
-        self.resource_handlers = ResourceHandlers(self.schema_builder, self.settings)
+        self.resource_handlers = ResourceHandlers(
+            self.schema_builder,
+            self.settings,
+            skill_registry=self.skill_registry
+        )
         self.prompt_handlers = PromptHandlers(self.settings)
 
         # Pass resource_handlers and self reference to tool handlers
         self.tool_handlers = ToolHandlers(
-            self.object_tools, self.settings, self.query_tool,
-            self.resource_handlers, mcp_server=self,
-            auth_service=self.auth_service
+            self.object_tools,
+            self.settings,
+            self.query_tool,
+            self.resource_handlers,
+            mcp_server=self,
+            auth_service=self.auth_service,
+            workflow_tools=self.workflow_tools,
+            skill_registry=self.skill_registry
         )
         
         # Load tools schema from JSON file
@@ -153,24 +188,30 @@ class MCPServer:
     def _build_openpages_query_description(self) -> str:
         """
         Build dynamic OpenPages query tool description based on configured object types
-        
-        Returns:
-            Formatted description string with examples from configured object types
         """
-        # Get configured object types
         object_types = []
         for obj_config in self.settings.OPENPAGES_OBJECT_TYPES:
             type_id = obj_config.get("type_id", "")
             display_name = obj_config.get("display_name", "")
             if type_id:
                 desc = f"[{type_id}]"
-                if display_name:
+                if display_name and display_name != type_id:
                     desc += f" - {display_name}"
                 object_types.append(desc)
         
-        # Build object types section
+        limit = getattr(self.settings, "OBJECT_TYPE_ENUM_LIMIT", 25)
+        if not isinstance(limit, int):
+            limit = 25
         if object_types:
-            object_types_section = "CONFIGURED OBJECT TYPES (available in this instance):\n" + "\n".join(f"- {ot}" for ot in object_types)
+            overflow_note = (
+                f"\n- ... and {len(object_types) - limit} more — read openpages://catalog/object_types for the full list"
+                if len(object_types) > limit else ""
+            )
+            object_types_section = (
+                "CONFIGURED OBJECT TYPES (available in this instance):\n"
+                + "\n".join(f"- {ot}" for ot in object_types[:limit])
+                + overflow_note
+            )
         else:
             object_types_section = """EXAMPLE OBJECT TYPES (OpenPages supports many object types - these are common examples):
 - [ObjectTypeA] - First object type
@@ -181,11 +222,18 @@ class MCPServer:
 - [ObjectTypeF] - Sixth object type
 - Any custom object types defined in your OpenPages instance"""
         
+        escape_style = getattr(self.settings, "OPENPAGES_QUERY_ESCAPE_STYLE", "backslash")
+        if not isinstance(escape_style, str):
+            escape_style = "backslash"
+        string_escaping = query_string_escaping_rule(escape_style)
+        
         return f"""Execute queries against OpenPages using the OpenPages query language.
+
+STRING LITERALS: {string_escaping} Reserved words inside properly quoted values are data, not commands.
 
 DOCUMENTATION: Read openpages://docs/query_syntax for complete syntax, examples, and best practices.
 
-[WARNING] MANDATORY WORKFLOW FOR JOIN QUERIES:
+⚠️ MANDATORY WORKFLOW FOR JOIN QUERIES:
 
 When user asks to find objects "under" or "within" another object (e.g., "action items under risk RB-01-Risk00189"):
 
@@ -211,7 +259,7 @@ When user asks to find objects "under" or "within" another object (e.g., "action
 - Resource ID must be NUMERIC (no quotes): WHERE [SOXRisk].[Resource ID] = 8228
 - Use exact field names from schema: [OPSS-AI:Status], not [Status]
 
-[TIP] **RECOMMENDED: Use ANCESTOR for multi-level hierarchies**
+💡 **RECOMMENDED: Use ANCESTOR for multi-level hierarchies**
 - Simpler: No need to know intermediate object types
 - Single query: Gets all descendants regardless of depth
 - Example: Risk→Task works even if path is Risk→Control→Task
@@ -229,15 +277,15 @@ Result: Fields are [OPSS-AI:Status], [OPSS-AI:Due Date], [OPSS-AI:Assignee]
 Step 3: Execute ANCESTOR query with numeric Resource ID
 Query: SELECT [SOXTask].[Resource ID], [SOXTask].[Name], [SOXTask].[OPSS-AI:Status] FROM [SOXRisk] JOIN [SOXTask] ON ANCESTOR([SOXRisk]) WHERE [SOXRisk].[Resource ID] = 8228
 
-[WARNING] COMMON MISTAKES TO AVOID:
-1. [NO]  Using Name in ANCESTOR: WHERE [SOXRisk].[Name] = 'RB-01-Risk00189'
-   [YES] Use Resource ID: WHERE [SOXRisk].[Resource ID] = 8228
-2. [NO]  Quotes around Resource ID: WHERE [SOXRisk].[Resource ID] = '8228'
-   [YES] No quotes (numeric): WHERE [SOXRisk].[Resource ID] = 8228
-3. [NO]  Assuming field names: [Status], [Due Date]
-   [YES] Read schema first: [OPSS-AI:Status], [OPSS-AI:Due Date]
-4. [NO]  Claiming relationships exist without checking
-   [YES] Read catalog/schema to verify relationships
+⚠️ COMMON MISTAKES TO AVOID:
+1. ❌ Using Name in ANCESTOR: WHERE [SOXRisk].[Name] = 'RB-01-Risk00189'
+   ✅ Use Resource ID: WHERE [SOXRisk].[Resource ID] = 8228
+2. ❌ Quotes around Resource ID: WHERE [SOXRisk].[Resource ID] = '8228'
+   ✅ No quotes (numeric): WHERE [SOXRisk].[Resource ID] = 8228
+3. ❌ Assuming field names: [Status], [Due Date]
+   ✅ Read schema first: [OPSS-AI:Status], [OPSS-AI:Due Date]
+4. ❌ Claiming relationships exist without checking
+   ✅ Read catalog/schema to verify relationships
 
 SCHEMA WORKFLOW: Read openpages://catalog/object_types to discover available types (format: {{"types":[{{"name":"SOXTask","label":"Action Item"}}]}}). For relationships between types, read openpages://catalog/relationships (format: {{"rels":[{{"type":"SOXTask","parent":["SOXIssue"],"child":["SOXDocument"]}}]}}). For detailed field information, read openpages://schema/{{ObjectType}}. Cache for the session.
 
@@ -278,11 +326,11 @@ FROM [ObjectType]
 GROUP BY [ObjectType].[Status]
 ORDER BY COUNT(*) DESC
 
-[WARNING] COUNT Limitation: Cannot be used with JOIN operations (see RESTRICTIONS)
+⚠️ COUNT Limitation: Cannot be used with JOIN operations (see RESTRICTIONS)
 
 ## HIERARCHICAL JOINS
 
-[CRITICAL] Read openpages://catalog/relationships or openpages://schema/{{ObjectType}} BEFORE constructing JOIN queries!
+⚠️ CRITICAL: Read openpages://catalog/relationships or openpages://schema/{{ObjectType}} BEFORE constructing JOIN queries!
 
 The relationships catalog shows minimal relationship info: {{"direction": "parent|child", "type": "TargetType"}}
 
@@ -297,12 +345,12 @@ DECISION LOGIC - When to use PARENT vs ANCESTOR:
    - **PREFER ANCESTOR** - Simpler, no need to know intermediate types
    - Alternative: Chain multiple PARENT joins (complex, requires knowing all intermediate types)
 
-[TIP] ANCESTOR Benefits:
+💡 ANCESTOR Benefits:
 - Works without knowing intermediate object types
 - Single query for all descendants at any depth
 - Simpler to construct and maintain
 
-[NOTE] DESCENDANT is NOT supported. Use ANCESTOR instead for multi-level hierarchies.
+⚠️ NOTE: DESCENDANT is NOT supported. Use ANCESTOR instead for multi-level hierarchies.
 
 SYNTAX PATTERNS:
 
@@ -319,7 +367,7 @@ FROM [ParentType] JOIN [ChildType] ON ANCESTOR([ParentType]) WHERE [ParentType].
 Example: FROM [ObjectTypeA] JOIN [ObjectTypeC] ON ANCESTOR([ObjectTypeA]) WHERE [ObjectTypeA].[Resource ID] = 12345
 Gets all ObjectTypeC under ObjectTypeA, regardless of intermediate levels (ObjectTypeB, etc.)
 
-[WARNING] ANCESTOR RESTRICTIONS:
+⚠️ ANCESTOR RESTRICTIONS:
   - MUST filter by Resource ID: WHERE [ParentType].[Resource ID] = numeric_id (NO quotes, NO Name field)
   - Resource ID must be NUMERIC without quotes (e.g., 8228, not '8228')
   - Cannot use Name field: WHERE [ParentType].[Name] = 'xyz' will FAIL
@@ -334,7 +382,7 @@ Direct child: FROM [ObjectTypeA] JOIN [ObjectTypeB] ON PARENT([ObjectTypeA])
 Indirect children: FROM [ObjectTypeA] JOIN [ObjectTypeC] ON ANCESTOR([ObjectTypeA]) WHERE [ObjectTypeA].[Resource ID] = 1234
 With filters: FROM [ObjectTypeA] JOIN [ObjectTypeB] ON PARENT([ObjectTypeA]) WHERE [ObjectTypeA].[Status] = 'Active'
 
-[CRITICAL] REMINDERS:
+⚠️ CRITICAL REMINDERS:
 - ANCESTOR requires Resource ID (numeric, no quotes): WHERE [Type].[Resource ID] = 8228
 - PARENT/CHILD can use Name: WHERE [Type].[Name] = 'name-value'
 - Always read schema BEFORE constructing queries to get exact field names
@@ -358,19 +406,12 @@ NOT Supported:
     def _load_tools_schema(self) -> None:
         """
         Initialize base tools schema and dynamically add tools for configured object types
-        
-        Tool exposure is controlled by TOOL_EXPOSURE_MODE setting:
-        - "all": Expose both ontology_based and type_based tools (default)
-        - "ontology_based": Expose ontology based generic tools (execute_openpages_query, upsert_object, delete_object, associate_objects, dissociate_objects)
-        - "type_based": Expose type-specific tools (upsert_control, query_controls, etc.) plus delete_object
-
-        Note: delete_object is always exposed as it's a generic operation without type-specific equivalent.
-        In type_based mode, associations are handled via the upsert tool.
         """
         logger.info(f"Initializing base tools schema (exposure mode: {self.settings.TOOL_EXPOSURE_MODE})")
         
-        # Get context schema to add to all tools
+        # Get context schema to add to all tools (only auth context variables)
         context_properties = build_context_schema()
+        full_context_properties = build_full_context_schema()
         
         # Check tool exposure mode
         exposure_mode = self.settings.TOOL_EXPOSURE_MODE.lower()
@@ -385,11 +426,35 @@ NOT Supported:
                     "properties": {
                         "text": {
                             "type": "string",
-                            "description": "The text to echo"
-                    },
+                            "description": "Echo the input text. Accepts optional context variables."
+                        },
                         **context_properties
                     },
                     "required": ["text"]
+                }
+            },
+            {
+                "name": "get_context",
+                "description": (
+                    "Returns the current OpenPages UI context: the object the user is viewing "
+                    "(type, ID, name), the current view type and name, workflow stage, user "
+                    "identity, locale, base URL, and any errors/alerts currently shown in the UI "
+                    "(op_errors; a JSON array of alert objects, or a JSON-encoded string of one). "
+                    "Call this when the user asks about an error, warning or failure on screen. "
+                    "Call this FIRST whenever the user's request involves the current object, "
+                    "current view, or phrases like 'what I'm on', 'this risk/control/issue', "
+                    "'summarize current', or any context-aware action. "
+                    "Also call this when the user refers to themselves ('me', 'my', 'assigned to me') "
+                    "to get op_username. "
+                    "Do NOT pass context variables manually to other tools — call this tool "
+                    "to retrieve them, then use the returned values in subsequent tool calls."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        **full_context_properties
+                    },
+                    "required": []
                 }
             },
             {
@@ -405,7 +470,7 @@ NOT Supported:
             },
             {
                 "name": "get_resource",
-                "description": "Get a resource by its URI. Resources include object type schemas (openpages://schema/{ObjectType}), the object types catalog (openpages://catalog/object_types), and the object relationships catalog (openpages://catalog/relationships). [CRITICAL] You MUST call this tool to get exact field names BEFORE constructing ANY query. Field names vary by instance and may include field group prefixes (e.g., [OPSS-Iss:Status]). DO NOT assume field names - always verify against the schema. This tool provides the same information as the resources/read endpoint for MCP clients that cannot use that endpoint. [TIP] PERFORMANCE TIP: Start with mode='compact' for 5-10x faster response. Automatically switch to mode='full' if user asks about fields not in compact schema or needs enum values.",
+                "description": "Get a resource by its URI. Resources include object type schemas (openpages://schema/{ObjectType}), the object types catalog (openpages://catalog/object_types), and the object relationships catalog (openpages://catalog/relationships). ⚠️ CRITICAL: You MUST call this tool to get exact field names BEFORE constructing ANY query. Field names vary by instance and may include field group prefixes (e.g., [OPSS-Iss:Status]). DO NOT assume field names - always verify against the schema. This tool provides the same information as the resources/read endpoint for MCP clients that cannot use that endpoint. 💡 PERFORMANCE TIP: Start with mode='compact' for 5-10x faster response. Automatically switch to mode='full' if user asks about fields not in compact schema or needs enum values.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -424,6 +489,39 @@ NOT Supported:
                 }
             }
         ]
+
+        # Add list_skills and get_skill if skills enabled
+        if self.settings.SKILLS_ENABLED:
+            self.tools.append({
+                "name": "list_skills",
+                "description": "List the GRC playbooks (skills) available on this server. Call this first when the user asks for a multi-step GRC job (triage, assessment, remediation planning) to check whether a playbook covers it. Returns name + one-line description for each skill.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        **context_properties
+                    },
+                    "required": []
+                }
+            })
+            self.tools.append({
+                "name": "get_skill",
+                "description": "Read a GRC playbook and follow its steps. Returns the full skill instructions only — the server never executes them; the agent reads them and then acts through the normal GRC tools. Use list_skills first to discover available skills. Optionally pass a reference filename to retrieve a specific deep-detail reference document attached to the skill.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Skill name as returned by list_skills (e.g. 'regulatory-change-triage')"
+                        },
+                        "reference": {
+                            "type": "string",
+                            "description": "Optional: filename of a reference document within the skill (e.g. 'rcm-field-mapping.md'). Omit to get the main SKILL.md."
+                        },
+                        **context_properties
+                    },
+                    "required": ["name"]
+                }
+            })
         
         # Add execute_openpages_query tool if mode is "all" or "ontology_based"
         if exposure_mode in ["all", "ontology_based"]:
@@ -436,7 +534,7 @@ NOT Supported:
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "OpenPages query language statement. [CRITICAL] NEVER use aliases or AS keyword - they are NOT supported. [YES]  ALWAYS use full object type names: [ObjectType].[FieldName] everywhere in the query. [WARNING] You MUST call get_resource tool BEFORE constructing this query to get exact field names. Field names are case-sensitive and may include field group prefixes. MUST enclose all entity names in square brackets. WRONG: FROM [ObjectTypeA] AS [c] | CORRECT: FROM [ObjectTypeA]. Example: SELECT [ObjectType].[Resource ID], [ObjectType].[Name] FROM [ObjectType] JOIN [OtherType] ON PARENT([ObjectType]) WHERE [ObjectType].[Group-Name:Field-Name]= 'Active'"
+                            "description": "OpenPages query language statement. ⚠️ CRITICAL: NEVER use aliases or AS keyword - they are NOT supported. ✅ ALWAYS use full object type names: [ObjectType].[FieldName] everywhere in the query. ⚠️ You MUST call get_resource tool BEFORE constructing this query to get exact field names. Field names are case-sensitive and may include field group prefixes. MUST enclose all entity names in square brackets. WRONG: FROM [ObjectTypeA] AS [c] | CORRECT: FROM [ObjectTypeA]. Example: SELECT [ObjectType].[Resource ID], [ObjectType].[Name] FROM [ObjectType] JOIN [OtherType] ON PARENT([ObjectType]) WHERE [ObjectType].[Group-Name:Field-Name]= 'Active'. Escape apostrophes using the configured string-escaping rule in this tool's description."
                         },
                         "offset": {
                             "type": "integer",
@@ -453,7 +551,7 @@ NOT Supported:
                             "type": "string",
                             "enum": ["table", "json", "list"],
                             "description": "Output format: 'table' (default), 'json', or 'list'"
-                    },
+                        },
                         **context_properties
                     },
                     "required": ["query"]
@@ -468,29 +566,25 @@ NOT Supported:
         
         # Add generic tools if mode is "all" or "ontology_based"
         if exposure_mode in ["all", "ontology_based"]:
-            logger.info("Adding generic upsert, associate, and dissociate tools")
-            self._add_generic_associate_dissociate_tools()
+            logger.info("Adding generic upsert, associate, dissociate, trigger_rules, and workflow tools")
             self._add_generic_upsert_tool()
-            
+            self._add_generic_associate_dissociate_tools()
+            self._add_generic_trigger_rules_tool()
+            self._add_workflow_tools()
         else:
-            logger.info("Skipping generic upsert/associate/dissociate tools (exposure mode: type_based)")
+            logger.info("Skipping generic upsert/associate/dissociate/workflow tools (exposure mode: type_based)")
 
         # Add type-specific tools if mode is "all" or "type_based"
         if exposure_mode in ["all", "type_based"]:
             logger.info("Adding type-specific upsert and query tools")
-            # Dynamically add tools for each configured object type
             self._add_dynamic_tools_to_schema()
         else:
             logger.info("Skipping type-specific tools (exposure mode: ontology_based)")
     
     def _add_generic_delete_tool(self) -> None:
-        """
-        Add a single generic delete tool that works for all configured object types
-        """
+        """Add generic delete_object tool."""
         logger.info("Adding generic delete tool")
         
-        # Build enum of configured object types (tool_prefix values only)
-        # These are the object types that have tools configured
         object_type_enum = []
         object_type_descriptions = []
         
@@ -501,31 +595,30 @@ NOT Supported:
             
             if tool_prefix:
                 object_type_enum.append(tool_prefix)
-                # Add helpful description showing the mapping
                 object_type_descriptions.append(f"'{tool_prefix}' ({type_id} - {display_name})")
         
-        # Get namespace from settings
         namespace = self.settings.NAMESPACE
-        
-        # Build tool name with namespace if present
         tool_name = build_tool_name("delete_object", namespace)
         
-        # Build description with available types
-        types_list = ", ".join(object_type_descriptions)
+        limit = getattr(self.settings, "OBJECT_TYPE_ENUM_LIMIT", 25)
+        if not isinstance(limit, int):
+            limit = 25
+        types_list = ", ".join(object_type_descriptions[:limit])
+        if len(object_type_descriptions) > limit:
+            types_list += f", and {len(object_type_descriptions) - limit} more (see openpages://catalog/object_types)"
         
-        # Get context schema
         context_properties = build_context_schema()
+        ai_audit_properties = build_ai_audit_schema()
         
         self.tools.append({
             "name": tool_name,
-            "description": f"Delete any configured object in OpenPages by resource ID, path, or name. Supported object types: {types_list}. If multiple objects match the name, an error will be returned with the list of matches. Accepts optional context variables.",
+            "description": f"Delete any configured object in OpenPages by resource ID, path, or name. Read openpages://catalog/object_types for the list of available object types. If multiple objects match the name, an error will be returned with the list of matches. Accepts optional context variables.\n## AI AUDITING\nSend 'update_rationale' with every write you make on a user's behalf: one or two plain sentences saying why you made the change. It is recorded in the OpenPages audit log for compliance auditors. It never appears on the object itself.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object_type": {
                         "type": "string",
-                        "enum": object_type_enum,
-                        "description": f"Type of object to delete. Must be one of: {', '.join(object_type_enum)}. Use the tool_prefix value from configuration."
+                        "description": "Type of object to delete (e.g., 'SOXIssue' or 'Issue'). Accepts the technical type name, tool prefix, or display label as returned by openpages://catalog/object_types."
                     },
                     "resource_id": {
                         "type": "string",
@@ -538,22 +631,19 @@ NOT Supported:
                     "name": {
                         "type": "string",
                         "description": "Name of the object to delete. If multiple objects have the same name, an error will be returned (one of resource_id, path, or name is required)"
-                },
+                    },
+                    **ai_audit_properties,
                     **context_properties
                 },
-                "required": ["object_type"]
+                "required": ["object_type", "update_rationale"]
             }
         })
-        logger.info(f"Added generic {tool_name} tool supporting {len(object_type_enum)} configured object types: {', '.join(object_type_enum)}")
+        logger.info(f"Added generic {tool_name} tool")
     
     def _add_generic_upsert_tool(self) -> None:
-        """
-        Add a single generic upsert tool that works for all configured object types
-        Uses the published schema from MCP resources for field definitions
-        """
+        """Add generic upsert_object tool."""
         logger.info("Adding generic upsert tool")
         
-        # Build enum of configured object types (tool_prefix values only)
         object_type_enum = []
         object_type_descriptions = []
         
@@ -564,26 +654,18 @@ NOT Supported:
             
             if tool_prefix:
                 object_type_enum.append(tool_prefix)
-                # Add helpful description showing the mapping
                 object_type_descriptions.append(f"'{tool_prefix}' ({type_id} - {display_name})")
         
-        # Get namespace from settings
         namespace = self.settings.NAMESPACE
-        
-        # Build tool name with namespace if present
         tool_name = f"{namespace}_upsert_object" if namespace else "upsert_object"
         
-        # Build description with available types
-        types_list = ", ".join(object_type_descriptions)
-        
-        # Get context schema
         context_properties = build_context_schema()
+        ai_audit_properties = build_ai_audit_schema()
         
         self.tools.append({
             "name": tool_name,
             "description": f"""Create or update any configured object in OpenPages (upsert operation).
-
-Supported object types: {types_list}
+Read openpages://catalog/object_types for the list of available object types.
 
 ## QUICK START
 1. Read schema ONCE: openpages://schema/{{ObjectType}} → cache field names, types, enum values
@@ -595,7 +677,8 @@ Supported object types: {types_list}
 • All properties (parent, fields, description) are copied automatically
 • Override any field by explicitly providing it in the request
 • Supports: Resource ID (e.g., '10509'), full path (e.g., '/issue-IS001-001'), or name (e.g., 'issue-IS001-001')
-• Example: {{"object_type": "issue", "name": "New-Issue", "copy_from": "10509"}}
+• Example: {{"object_type": "SOXIssue", "name": "New-Issue", "copy_from": "10509"}}
+
 
 ## OPERATION MODE
 Auto-detects insert vs update:
@@ -614,11 +697,15 @@ Schema-Based (read schema first):
 New Objects Only:
 • primaryParentId: Resource ID or full path (e.g., '10101' or '/_op_sox/Folder')
 • OR primaryParentType + primaryParentName: Type and name combination
+On update, a new primaryParentId (or primaryParentType + primaryParentName) moves the record to that parent.
 
 ## ENUM VALUES
 • ENUM_TYPE: Single string (e.g., 'Value1')
 • MULTI_VALUE_ENUM: Array of strings (e.g., ['Value1', 'Value2'])
 • Get valid values from schema's enum_values array
+
+## AI AUDITING
+Send 'update_rationale' with every write you make on a user's behalf: one or two plain sentences saying why you made the change. It is recorded in the OpenPages audit log for compliance auditors. It is NOT the object's 'description' field and never appears on the object — do not put the same text in both.
 
 Accepts optional context variables.""",
             "inputSchema": {
@@ -626,8 +713,7 @@ Accepts optional context variables.""",
                 "properties": {
                     "object_type": {
                         "type": "string",
-                        "enum": object_type_enum,
-                        "description": f"Type of object to upsert. Must be one of: {', '.join(object_type_enum)}. Use the tool_prefix value from configuration."
+                        "description": "Type of object to upsert (e.g., 'SOXIssue' or 'Issue'). Accepts the technical type name, tool prefix, or display label as returned by openpages://catalog/object_types."
                     },
                     "name": {
                         "type": "string",
@@ -652,15 +738,15 @@ Accepts optional context variables.""",
                     },
                     "primaryParentId": {
                         "type": "string",
-                        "description": "[REQUIRED] FOR NEW OBJECTS (unless using copy_from): The main hierarchical parent (typically for folder location). Supports: Resource ID (e.g., '10101'), full path (e.g., '/_op_sox/Project/Default/Folder'), or use primaryParentType+primaryParentName instead. For ADDITIONAL/SECONDARY parents, use associateParent_* fields. When creating a new object, you MUST provide either this field OR both primaryParentType+primaryParentName OR use copy_from parameter."
+                        "description": "🔴 REQUIRED FOR NEW OBJECTS (unless using copy_from): The main hierarchical parent (typically for folder location). Supports: Resource ID (e.g., '10101'), full path (e.g., '/_op_sox/Project/Default/Folder'), or use primaryParentType+primaryParentName instead. For ADDITIONAL/SECONDARY parents, use associateParent_* fields. When creating a new object, you MUST provide either this field OR both primaryParentType+primaryParentName OR use copy_from parameter."
                     },
                     "primaryParentType": {
                         "type": "string",
-                        "description": "[REQUIRED] FOR NEW OBJECTS (with primaryParentName): Type of the main parent object. Alternative to primaryParentId. When creating a new object, you MUST provide this field along with primaryParentName if not using primaryParentId. For additional parents, use associateParent_* fields. Example: 'SOXBusEntity', 'SOXProcess'"
+                        "description": "🔴 REQUIRED FOR NEW OBJECTS (with primaryParentName): Type of the main parent object. Alternative to primaryParentId. When creating a new object, you MUST provide this field along with primaryParentName if not using primaryParentId. For additional parents, use associateParent_* fields. Example: 'SOXBusEntity', 'SOXProcess'"
                     },
                     "primaryParentName": {
                         "type": "string",
-                        "description": "[REQUIRED] FOR NEW OBJECTS (with primaryParentType): Name of the main parent object. Alternative to primaryParentId. When creating a new object, you MUST provide this field along with primaryParentType if not using primaryParentId. For additional parents, use associateParent_* fields."
+                        "description": "🔴 REQUIRED FOR NEW OBJECTS (with primaryParentType): Name of the main parent object. Alternative to primaryParentId. When creating a new object, you MUST provide this field along with primaryParentType if not using primaryParentId. For additional parents, use associateParent_* fields."
                     },
                     "title": {
                         "type": "string",
@@ -672,59 +758,36 @@ Accepts optional context variables.""",
                     },
                     "fields": {
                         "type": "object",
-                        "description": "[REQUIRED] SCHEMA-BASED FIELDS ONLY: Dynamic field values as key-value pairs. ALL field names and values MUST come from the object type's schema (retrieved via get_resource). Field names must match exactly as defined in the schema (including any prefixes). For ENUM_TYPE fields, use exact 'name' values from the schema's enum_values array. Example: {'FieldGroup:FieldName1': 'StringValue', 'FieldGroup:FieldName2': 'EnumValue', 'FieldGroup:FieldName3': 'user@example.com'}",
+                        "description": "🔴 SCHEMA-BASED FIELDS ONLY: Dynamic field values as key-value pairs. ALL field names and values MUST come from the object type's schema (retrieved via get_resource). Field names must match exactly as defined in the schema (including any prefixes). For ENUM_TYPE fields, use exact 'name' values from the schema's enum_values array. Example: {'FieldGroup:FieldName1': 'StringValue', 'FieldGroup:FieldName2': 'EnumValue', 'FieldGroup:FieldName3': 'user@example.com'}",
                         "additionalProperties": True
                     },
+                    **ai_audit_properties,
                     **context_properties
                 },
-                "required": ["object_type", "name"]
+                "required": ["object_type", "name", "update_rationale"]
             }
         })
-        logger.info(f"Added generic {tool_name} tool supporting {len(object_type_enum)} configured object types: {', '.join(object_type_enum)}")
+        logger.info(f"Added generic {tool_name} tool")
 
     def _add_generic_associate_dissociate_tools(self) -> None:
-        """
-        Add generic associate and dissociate tools that work for all configured object types
-        """
+        """Add generic associate and dissociate tools."""
         logger.info("Adding generic associate and dissociate tools")
         
-        # Build enum of configured object types
-        object_type_enum = []
-        object_type_descriptions = []
-        
-        for obj_config in self.settings.OPENPAGES_OBJECT_TYPES:
-            tool_prefix = obj_config.get("tool_prefix")
-            type_id = obj_config.get("type_id")
-            display_name = obj_config.get("display_name", tool_prefix)
-            
-            if tool_prefix:
-                object_type_enum.append(tool_prefix)
-                object_type_descriptions.append(f"'{tool_prefix}' ({type_id} - {display_name})")
-        
-        # Get namespace from settings
         namespace = self.settings.NAMESPACE
-        
-        # Get context schema
         context_properties = build_context_schema()
         
-        # Build tool names with namespace if present
         associate_tool_name = build_tool_name("associate_objects", namespace)
         dissociate_tool_name = build_tool_name("dissociate_objects", namespace)
         
-        # Build description with available types
-        types_list = ", ".join(object_type_descriptions)
-        
-        # Add associate tool
         self.tools.append({
             "name": associate_tool_name,
-            "description": f"Associate objects in OpenPages using parent/child relationships. [CRITICAL] You MUST read the resource schema (openpages://schema/{{ObjectType}}) BEFORE using this tool to discover available associations. The schema shows the exact OpenPages type IDs (e.g., 'SOXRisk', 'SOXControl') and which relationship types are valid. Use the type IDs from the schema, NOT the tool_prefix values. Only Parent and Child relationship types are supported by the OpenPages REST API. Supported object types: {types_list}. Accepts optional context variables.",
+            "description": "Associate objects in OpenPages using parent/child relationships. Read openpages://catalog/object_types for the list of available object types. ⚠️ CRITICAL: You MUST read the resource schema (openpages://schema/{ObjectType}) BEFORE using this tool to discover available associations. The schema shows the exact OpenPages type IDs (e.g., 'SOXRisk', 'SOXControl') and which relationship types are valid. Use the type IDs from the schema, NOT the tool_prefix values. Only Parent and Child relationship types are supported by the OpenPages REST API. Accepts optional context variables.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object_type": {
                         "type": "string",
-                        "enum": object_type_enum,
-                        "description": f"Type of source object. Must be one of: {', '.join(object_type_enum)}. Use the tool_prefix value (e.g., 'issue' for SOXIssue, 'control' for SOXControl)."
+                        "description": "Type of source object (e.g., 'SOXIssue'). Use the technical type name as returned by openpages://catalog/object_types."
                     },
                     "resource_id": {
                         "type": "string",
@@ -776,17 +839,15 @@ Accepts optional context variables.""",
         })
         logger.info(f"Added generic {associate_tool_name} tool")
         
-        # Add dissociate tool
         self.tools.append({
             "name": dissociate_tool_name,
-            "description": f"Dissociate objects in OpenPages using parent/child relationships. [CRITICAL] You MUST read the resource schema (openpages://schema/{{ObjectType}}) BEFORE using this tool to discover available associations. The schema shows the exact OpenPages type IDs (e.g., 'SOXRisk', 'SOXControl') and which relationship types are valid. Use the type IDs from the schema, NOT the tool_prefix values. Only Parent and Child relationship types are supported by the OpenPages REST API. Supported object types: {types_list}. Accepts optional context variables.",
+            "description": "Dissociate objects in OpenPages using parent/child relationships. Read openpages://catalog/object_types for the list of available object types. ⚠️ CRITICAL: You MUST read the resource schema (openpages://schema/{ObjectType}) BEFORE using this tool to discover available associations. The schema shows the exact OpenPages type IDs (e.g., 'SOXRisk', 'SOXControl') and which relationship types are valid. Use the type IDs from the schema, NOT the tool_prefix values. Only Parent and Child relationship types are supported by the OpenPages REST API. Accepts optional context variables.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "object_type": {
                         "type": "string",
-                        "enum": object_type_enum,
-                        "description": f"Type of source object. Must be one of: {', '.join(object_type_enum)}. Use the tool_prefix value (e.g., 'issue' for SOXIssue, 'control' for SOXControl)."
+                        "description": "Type of source object (e.g., 'SOXIssue'). Use the technical type name as returned by openpages://catalog/object_types."
                     },
                     "resource_id": {
                         "type": "string",
@@ -837,18 +898,192 @@ Accepts optional context variables.""",
             }
         })
         logger.info(f"Added generic {dissociate_tool_name} tool")
-        
 
+    def _add_generic_trigger_rules_tool(self) -> None:
+        """Add trigger_rules tool."""
+        namespace = self.settings.NAMESPACE
+        tool_name = build_tool_name("trigger_rules", namespace)
+        context_properties = build_context_schema()
+
+        self.tools.append({
+            "name": tool_name,
+            "description": "Explicitly invoke the OpenPages rules engine against a specific object (e.g. a Regulatory Event) to evaluate routing and business rules. Call this after creating an object and adding library associations so the correct routing rule fires (Change Management, Enforcement Action, Guidance Alert, or fallback). Returns structured success or error — never raises an exception.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object_id": {
+                        "type": "string",
+                        "description": "The resource ID of the OpenPages object to evaluate rules against (e.g. a Regulatory Event ID returned by the create call)"
+                    },
+                    "object_type": {
+                        "type": "string",
+                        "description": "The object type name (e.g. 'SOXBusEntity') — used for logging and validation"
+                    },
+                    **context_properties
+                },
+                "required": ["object_id", "object_type"]
+            }
+        })
+        logger.info(f"Added generic {tool_name} tool")
+
+    def _add_workflow_tools(self) -> None:
+        """Add workflow definitions and workflow instances tools."""
+        namespace = self.settings.NAMESPACE
+        workflow_defs_tool_name = build_tool_name("get_workflow_definitions", namespace)
+        workflow_inst_tool_name = build_tool_name("get_workflow_instances", namespace)
+        context_properties = build_context_schema()
+
+        self.tools.append({
+            "name": workflow_defs_tool_name,
+            "description": (
+                "Get OpenPages workflow process definitions (templates that describe stages and actions). "
+                "STEP 1: Before calling this tool, read openpages://docs/workflow_guide for step-by-step "
+                "query patterns and openpages://workflow/schema/definitions to understand the response fields. "
+                "STEP 2: Use 'name' to look up a workflow — matched against both the workflow name "
+                "and label automatically, so pass whatever the user typed (e.g. 'BC Test Plan Creation'). "
+                "Use 'object_type' to filter by the GRC object type — SINGLE value only, not comma-separated. "
+                "Use 'id' to fetch one definition directly when you already know the numeric ID. "
+                "include_activities is false by default — only set it true when you need stage and transition detail. "
+                "When include_activities=true, activity_detail controls response size: "
+                "'structure' (default) returns stage names, transition names, targets, and conditions — enough for most questions. "
+                "'actions' adds touched fields, validation conditions, and validation messages. "
+                "Use it to explain why a validation blocks promotion. "
+                "'full' adds complete field-setter value expressions — only needed for deep action inspection. "
+                "Without any filter: lists all published workflow definitions."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Numeric workflow definition ID (e.g. '36'). When provided, fetches that single definition directly. When omitted, lists/filters definitions using name or object_type."
+                    },
+                    "object_type": {
+                        "type": "string",
+                        "description": "GRC object type name to filter by (e.g. 'SOXTask', 'SOXIssue'). Use the exact type_id — read openpages://catalog/object_types for the full list. Single value only. Ignored when 'id' is set."
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Workflow name or label to filter by (e.g. 'BC Test Plan Creation', 'Control Assessment'). Case-insensitive, exact match. Matched against both the workflow name and the label — pass whatever the user typed. Ignored when 'id' is set."
+                    },
+                    "include_activities": {
+                        "type": "boolean",
+                        "description": "Whether to include stage and transition detail (default false). Leave as false unless you need stage or transition details — omitting it returns a lightweight name/ID listing. When true, use activity_detail to control response size."
+                    },
+                    "activity_detail": {
+                        "type": "string",
+                        "enum": ["structure", "actions", "full"],
+                        "description": "Only used when include_activities=true. Controls how much action detail is returned per stage. Default: 'structure' — stage names, labels, types, access_type, transition names, targets, has_condition, comment_requirement, eval_expr. Actions shown as type name only. No pre_actions/post_actions. Keeps response small on any workflow. 'actions' — adds field names touched by each action (fields[], target_type), pre_actions/post_actions, and validation conditions and messages. Use it to explain validation failures without requesting 'full'. 'full' — complete field-setter value expressions, notify/bulk/text_override transition flags, all pre/post action detail. Only use when inspecting exact field values or date formulas set by an action."
+                    },
+                    **context_properties
+                },
+                "required": []
+            }
+        })
+
+        self.tools.append({
+            "name": workflow_inst_tool_name,
+            "description": (
+                "Get OpenPages workflow instances. "
+                "STEP 1: Before calling this tool, read openpages://docs/workflow_guide for step-by-step "
+                "query patterns and openpages://workflow/schema/instances to understand the response fields. "
+                "Without 'id': searches active (open) instances using optional filters. "
+                "The 'stage' and 'workflow_definition' filters accept technical names or display labels. "
+                "After an empty initial search, display labels are resolved and retried automatically. "
+                "Check filter_warnings when an empty response may contain an unknown or ambiguous label. "
+                "With 'id': fetches one specific active instance. "
+                "Use show_available_transitions=true, show_history=true, or show_events=true "
+                "to enrich a single instance fetch — all data is returned in ONE call, no separate tools needed. "
+                "Pass grc_object_id with show_available_transitions=true in search mode to resolve the active "
+                "instance AND evaluate transitions for that object in a single call. "
+                "USER SCOPING: omitting both 'user' and 'user_role' returns ALL open instances across ALL users. "
+                "To scope to the current user, you MUST pass user_role (e.g. 'assignee'). "
+                "COUNT QUERIES: set limit=1 — total_count is always in paging regardless of page size. "
+                "See openpages://docs/workflow_guide for full user scoping patterns and defaults."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Numeric activity instance ID (e.g. '385'). When provided, fetches that single active instance. When omitted, searches using the filter parameters below."
+                    },
+                    "show_history": {
+                        "type": "boolean",
+                        "description": "Only valid with 'id'. When true, appends a 'history' block with all predecessor activity instances for the owning process (complete and cancelled stages that preceded the current open stage). Use this to answer: 'What stages has this gone through?', 'Who was assigned at each stage?'. Default false."
+                    },
+                    "show_events": {
+                        "type": "boolean",
+                        "description": "Only valid with 'id'. When true, appends an 'events' block with the process audit event log (transitions, assignee changes, lifecycle events). Use this to answer: 'Who made which transitions and when?'. Default false."
+                    },
+                    "events_limit": {
+                        "type": "integer",
+                        "description": "Only used with show_events=true. Maximum number of most-recent events to return (default 50, 0 = all events)."
+                    },
+                    "grc_object_id": {
+                        "type": "string",
+                        "description": "Only used in search (when 'id' is omitted). Numeric GRC object resource ID to filter on (e.g. the op_object_id value from context). Returns only the active workflow instance(s) for that specific GRC object. Combine with show_available_transitions=true to resolve the instance AND evaluate transitions in a single call."
+                    },
+                    "show_available_transitions": {
+                        "type": "boolean",
+                        "description": "Can be used in BOTH modes:\n- With 'id': appends an 'available_transitions' block to the single instance response.\n- In search (when 'id' is omitted): REQUIRES grc_object_id to also be set. Appends a top-level 'available_transitions' map keyed by activity_instance_id. Use this to answer: \"Why can't I promote?\", \"What can I do next?\". Default false."
+                    },
+                    "stage": {
+                        "type": "string",
+                        "description": "Only used in search (when 'id' is omitted). Filter by current workflow stage system name or display label (e.g. 'Review' or 'In Review'). Display labels are resolved automatically after an empty initial search. If filter_warnings reports an ambiguous label, also provide workflow_definition or object_type to narrow the match."
+                    },
+                    "user": {
+                        "type": "string",
+                        "description": "Filter by username or user ID. When omitted, the REST layer defaults to the current session user. Pass a specific username (e.g. 'jsmith') to query another user's items."
+                    },
+                    "user_role": {
+                        "type": "string",
+                        "enum": ["assignee", "subscriber", "oversight"],
+                        "description": "Filter by the user's role in the workflow. When omitted alongside 'user', no user filter is applied and all open instances are returned. Pass 'assignee' (with 'user' omitted) to scope results to the current user's assigned items. See openpages://docs/workflow_guide for full scoping rules."
+                    },
+                    "object_type": {
+                        "type": "string",
+                        "description": "GRC object type name to filter on (e.g. 'SOXTask', 'SOXIssue'). Use the exact type_id — read openpages://catalog/object_types for the full list. Single value only."
+                    },
+                    "workflow_definition": {
+                        "type": "string",
+                        "description": "Filter by workflow definition technical name, display label, or numeric ID (e.g. 'BC Test Plan Creation' or '36'). Display labels are resolved automatically after an empty initial search."
+                    },
+                    "sort_field": {
+                        "type": "string",
+                        "enum": ["due_date", "workflow", "stage"],
+                        "description": "Sort results by this field (default: due_date)."
+                    },
+                    "sort_direction": {
+                        "type": "string",
+                        "enum": ["asc", "desc"],
+                        "description": "Sort direction (default: asc)."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Page number to return, 1-based (default 1)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of results per page. For count-only questions ('how many items are in stage X?'), set limit=1 — paging.total_count is always returned regardless of page size, so fetching one record is sufficient and avoids unnecessary data transfer."
+                    },
+                    **context_properties
+                },
+                "required": []
+            }
+        })
+        logger.info(f"Added workflow tools: {workflow_defs_tool_name}, {workflow_inst_tool_name}")
+    
     def _add_dynamic_tools_to_schema(self) -> None:
         """
         Dynamically add tools to the schema based on configured object types
         """
         logger.info("Adding dynamic tools to schema based on configured object types")
         
-        # Keep track of existing tool names to avoid duplicates
         existing_tool_names = {tool["name"] for tool in self.tools}
         
-        # Process each object type
         for obj_config in self.settings.OPENPAGES_OBJECT_TYPES:
             obj_type = obj_config.get("type_id")
             tool_prefix = obj_config.get("tool_prefix")
@@ -865,20 +1100,17 @@ Accepts optional context variables.""",
                 
             logger.debug(f"Processing object type: {obj_type} with prefix {tool_prefix} and namespace {namespace}")
             
-            # Build tool name with namespace if provided
-            # Named _make_tool_name to avoid shadowing the module-level build_tool_name import
             def _make_tool_name(operation: str) -> str:
                 if namespace:
                     return f"{namespace}_{operation}_{tool_prefix}"
                 return f"{operation}_{tool_prefix}"
             
-            # Get context schema for dynamic tools
             context_properties = build_context_schema()
+            ai_audit_properties = build_ai_audit_schema()
             
-            # Upsert tool
             upsert_tool_name = _make_tool_name("upsert")
             if upsert_tool_name not in existing_tool_names:
-                upsert_description = tool_descriptions.get("upsert", f"Create or update a {display_name.lower()} in OpenPages (upsert operation). Accepts optional context variables.")
+                upsert_description = tool_descriptions.get("upsert", f"Create or update a {display_name.lower()} in OpenPages (upsert operation). Accepts optional context variables.\n## AI AUDITING\nSend 'update_rationale' with every write you make on a user's behalf: one or two plain sentences saying why you made the change.")
                 self.tools.append({
                     "name": upsert_tool_name,
                     "description": upsert_description,
@@ -889,18 +1121,18 @@ Accepts optional context variables.""",
                             "id": {"type": "string", "description": "Resource ID for direct lookup (optional)"},
                             "path": {"type": "string", "description": "Full path for lookup (optional)"},
                             "operation": {"type": "string", "enum": ["insert", "update", "auto"], "description": "Operation mode"},
-                            "primaryParentId": {"type": "string", "description": f"Parent object ID (optional)"},
-                            "title": {"type": "string", "description": f"Title (optional)"},
-                            "description": {"type": "string", "description": f"Description (optional)"},
+                            "primaryParentId": {"type": "string", "description": "Parent object ID (optional)"},
+                            "title": {"type": "string", "description": "Title (optional)"},
+                            "description": {"type": "string", "description": "Description (optional)"},
+                            **ai_audit_properties,
                             **context_properties
                         },
-                        "required": ["name"]
+                        "required": ["name", "update_rationale"]
                     }
                 })
                 existing_tool_names.add(upsert_tool_name)
                 logger.info(f"Added dynamic tool: {upsert_tool_name}")
                 
-            # Query tool
             query_tool_name = _make_tool_name("query") + "s"
             if query_tool_name not in existing_tool_names:
                 query_description = tool_descriptions.get("query", f"Query for {display_name.lower()}s in OpenPages")
@@ -910,13 +1142,14 @@ Accepts optional context variables.""",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "description": f"Filter by name (optional)"},
+                            "name": {"type": "string", "description": "Filter by name (optional)"},
                             "filters": {"type": "object", "description": "Dynamic field filters", "additionalProperties": True},
                             "owner_filter": {"type": "boolean", "description": "Filter by current user (default: False)"},
                             "limit": {"type": "integer", "description": "Max results (default: 20)"},
                             "sort_by": {"type": "string", "description": "Field to sort by"},
                             "sort_order": {"type": "string", "description": "Sort order (ASC/DESC)"},
-                            "fields": {"type": "array", "items": {"type": "string", "enum": []}, "description": "Additional fields"}
+                            "fields": {"type": "array", "items": {"type": "string", "enum": []}, "description": "Additional fields"},
+                            **context_properties
                         }
                     }
                 })
@@ -924,13 +1157,9 @@ Accepts optional context variables.""",
                 logger.info(f"Added dynamic tool: {query_tool_name}")
                 
         logger.info(f"Dynamic tools schema initialization complete. Total tools: {len(self.tools)}")
-
-        logger.info(f"Dynamic tools schema initialization complete. Total tools: {len(self.tools)}")
     
     async def initialize_client(self) -> None:
-        """
-        Initialize the OpenPages client authentication
-        """
+        """Initialize the OpenPages client authentication"""
         logger.info("Initializing OpenPages client authentication")
         try:
             await self.client.initialize_auth()
@@ -942,14 +1171,10 @@ Accepts optional context variables.""",
     async def cleanup(self) -> None:
         """
         Cleanup resources and wait for background tasks to complete.
-        
-        Should be called during graceful shutdown to ensure background
-        schema loading completes or is cancelled properly.
         """
         if self._background_loader_task and not self._background_loader_task.done():
             logger.info("Waiting for background schema loader to complete...")
             try:
-                # Wait up to 30 seconds for background loading to complete
                 await asyncio.wait_for(self._background_loader_task, timeout=30.0)
                 logger.info("Background schema loader completed successfully")
             except asyncio.TimeoutError:
@@ -965,9 +1190,6 @@ Accepts optional context variables.""",
     async def _background_schema_loader(self) -> None:
         """
         Background task to load individual type schemas sequentially
-        
-        This runs after server startup to cache schemas for all types.
-        Schemas are loaded one at a time to avoid overwhelming the API.
         """
         logger.info("Starting background schema loading task")
         start_time = time.time()
@@ -981,8 +1203,6 @@ Accepts optional context variables.""",
                 continue
             
             try:
-                # Load type definition (will be cached in schema_builder)
-                # Note: get_type_definition() has internal caching, so repeated calls are fast
                 logger.debug(f"Background loading schema for {obj_type}")
                 type_def = await self.schema_builder.get_type_definition(obj_type)
                 
@@ -1007,55 +1227,32 @@ Accepts optional context variables.""",
         else:
             logger.info(f"Background schema loading complete: {failed_count} failed in {elapsed:.2f}s")
     
-    async def load_dynamic_schemas(self) -> None:
+    async def load_dynamic_schemas(self, auth_override: Optional[str] = None) -> None:
         """
         Load dynamic schemas for all configured object types.
-
-        Behaviour depends on TOOL_EXPOSURE_MODE:
-
-        * ``type_based`` / ``all`` — eager loading: type definitions are fetched
-          from OpenPages and tool schemas are updated before this method returns.
-          The server does not accept requests until loading is complete.
-
-        * ``ontology_based`` — fast-start path: ``dynamic_schemas_loaded`` is set
-          to ``True`` immediately so the server can begin accepting requests, then
-          :meth:`_background_schema_loader` is spawned as a detached
-          ``asyncio.Task`` (``self._background_loader_task``) to pre-warm the
-          resource schema cache in the background.  Individual resource schemas
-          are still fetched lazily on first access if the background task has not
-          yet reached them.  Call :meth:`cleanup` to cancel or await the task on
-          shutdown.
         """
         if self.dynamic_schemas_loaded:
             logger.debug("Dynamic schemas already loaded, skipping")
             return
         
-        # If include_all_object_types is enabled, fetch all object types from OpenPages
-        # and populate the settings, ignoring the object_types array
         if self.settings.INCLUDE_ALL_OBJECT_TYPES:
             logger.info("INCLUDE_ALL_OBJECT_TYPES is enabled, fetching all object types from OpenPages")
             try:
-                # Try to fetch types with associations using new API feature
-                types_response = await self.client.get_all_object_types(include_associations=True)
+                types_response = await self.client.get_all_object_types(include_associations=True, auth_override=auth_override)
                 
-                # Check if we got the optimized response with associations
                 if isinstance(types_response, dict) and 'types' in types_response:
                     logger.info("Using optimized API with associations included")
-                    # Store the types with associations in schema builder for optimization
                     self.schema_builder.set_types_with_associations(types_response)
-                    # Extract type names from the response
                     all_type_ids = sorted([
                         t['name'] for t in types_response.get('types', [])
                         if isinstance(t, dict) and 'name' in t
                     ])
                 else:
-                    # Fallback: got list of type names (old API or feature not supported)
                     all_type_ids = types_response if isinstance(types_response, list) else []
                     logger.info("Using standard API without associations (will fetch separately)")
                 
                 logger.info(f"Fetched {len(all_type_ids)} object types from OpenPages")
                 
-                # Clear existing object types and create default configurations for all types
                 self.settings.OPENPAGES_OBJECT_TYPES = []
                 for type_id in all_type_ids:
                     default_config = {
@@ -1080,12 +1277,10 @@ Accepts optional context variables.""",
                 
                 logger.info(f"Populated settings with {len(self.settings.OPENPAGES_OBJECT_TYPES)} object type configurations")
                 
-                # Pre-populate resource_handlers configured types cache to avoid API call on first resource access
                 if hasattr(self, 'resource_handlers') and self.resource_handlers:
                     self.resource_handlers._configured_types_cache = set(all_type_ids)
                     logger.info(f"Pre-populated resource_handlers configured types cache with {len(all_type_ids)} types")
                     
-                    # Pre-cache catalog/relationship resource to avoid delay on first access
                     try:
                         logger.info("Pre-caching catalog/relationships resource")
                         relationship_uri = "openpages://catalog/relationships"
@@ -1099,7 +1294,6 @@ Accepts optional context variables.""",
                             exc_info=True
                         )
                 
-                # Rebuild object_tools dictionary with the new object types
                 logger.info("Rebuilding object_tools with dynamically loaded object types")
                 self.object_tools = {}
                 for obj_config in self.settings.OPENPAGES_OBJECT_TYPES:
@@ -1111,61 +1305,45 @@ Accepts optional context variables.""",
                 
                 logger.info(f"Rebuilt {len(self.object_tools)} object tools")
                 
-                # Rebuild tool handlers with updated object_tools
                 self.tool_handlers = ToolHandlers(
                     self.object_tools,
                     self.settings,
                     self.query_tool,
                     self.resource_handlers,
                     self,
-                    self.auth_service
+                    self.auth_service,
+                    self.workflow_tools,
+                    self.skill_registry
                 )
                 logger.info("Tool handlers rebuilt with updated object_tools")
                 
-                # Update request processor's tool_handlers reference
                 self.request_processor.tool_handlers = self.tool_handlers
                 logger.info("Request processor updated with new tool_handlers")
                 
-                # Now rebuild the MCP tools schema
                 logger.info("Rebuilding MCP tools schema")
                 self.tools = []
                 self._load_tools_schema()
                 logger.info(f"Tools rebuilt: {len(self.tools)} tools available")
                 
-                # Update request processor's tools list
                 self.request_processor.tools = self.tools
                 logger.info("Request processor updated with new tools list")
                 
             except Exception as e:
                 logger.error(f"Failed to fetch all object types from OpenPages: {e}. Server will start with limited functionality.")
-                # Continue with empty object types - server will still work for queries
         
-        # Skip expensive tool schema loading for ontology_based mode
-        # In ontology mode, tools are generic and don't need type-specific schemas
-        # Resources (openpages://schema/{type}) are loaded on-demand and cached
         if self.settings.TOOL_EXPOSURE_MODE == "ontology_based":
             logger.info("TOOL_EXPOSURE_MODE is 'ontology_based' - skipping expensive tool schema building")
-            
-            # Fast startup with background schema loading
-            # Server starts immediately, schemas load in background, lazy fallback for immediate requests
-            
-            # Mark schemas as loaded so server can start accepting requests
             self.dynamic_schemas_loaded = True
             self.request_processor.set_dynamic_schemas_loaded(True)
-            
-            # Start background schema loading task and store reference for graceful shutdown
             self._background_loader_task = asyncio.create_task(self._background_schema_loader())
-            
             logger.info(
                 f"Startup complete. {len(self.settings.OPENPAGES_OBJECT_TYPES)} object types available. "
                 f"Schemas loading in background."
             )
             return
         
-        # For type_based or all modes, do eager loading (legacy behavior)
         logger.info("Loading schemas eagerly for type_based/all mode")
         
-        # Pre-fetch configured types once to avoid repeated API calls
         configured_type_ids = set(
             obj_config.get("type_id")
             for obj_config in self.settings.OPENPAGES_OBJECT_TYPES
@@ -1173,23 +1351,19 @@ Accepts optional context variables.""",
         )
         logger.info(f"Pre-fetched {len(configured_type_ids)} configured type IDs for relationship filtering")
         
-        # Eager loading: Cache type definitions and relationship metadata for catalog
         async def cache_type_definition_for_catalog(obj_config: Dict[str, Any]) -> None:
             obj_type = obj_config.get("type_id")
             if not obj_type:
                 return
             
             try:
-                # Load type definition (includes associations) - this will be cached in schema_builder
-                type_def = await self.schema_builder.get_type_definition(obj_type)
+                type_def = await self.schema_builder.get_type_definition(obj_type, auth_override=auth_override)
                 if not type_def:
                     logger.warning(f"Could not load type definition for {obj_type}")
                     return
                 
-                # Extract detailed hierarchical relationships using the same method as resource schemas
-                # Pass configured_type_ids to avoid repeated API calls
                 from src.app.mcp.resource_handlers import ResourceHandlers
-                resource_handler = ResourceHandlers(self.schema_builder, self.settings)
+                resource_handler = ResourceHandlers(self.schema_builder, self.settings, skill_registry=self.skill_registry)
                 relationships = await resource_handler._extract_hierarchical_relationships(
                     type_def, obj_type, configured_types=configured_type_ids
                 )
@@ -1200,140 +1374,18 @@ Accepts optional context variables.""",
                 logger.warning(f"Could not cache type definition for {obj_type}: {e}")
                 obj_config["_cached_relationships"] = []
         
-        # Cache type definitions in parallel - no artificial limits, let asyncio handle it
-        # The httpx client already has connection pooling and limits
         tasks = [
             cache_type_definition_for_catalog(obj_config)
             for obj_config in self.settings.OPENPAGES_OBJECT_TYPES
         ]
         await asyncio.gather(*tasks)
         
-        # Mark schemas as loaded
         self.dynamic_schemas_loaded = True
         self.request_processor.set_dynamic_schemas_loaded(True)
         logger.info(f"Eager loading complete. {len(self.settings.OPENPAGES_OBJECT_TYPES)} object types cached.")
-        return
-        
-        # For type_based or all modes, do full schema loading (legacy behavior)
-        logger.info("Loading dynamic schemas for all configured object types (parallel mode)")
-        
-        try:
-            # Get list of available type IDs for parent type enum (filter out None values)
-            available_types: List[str] = [
-                type_id
-                for obj_config in self.settings.OPENPAGES_OBJECT_TYPES
-                if (type_id := obj_config.get("type_id")) is not None
-            ]
-            
-            # Helper function to load schema for a single object type
-            async def load_schema_for_type(obj_config: Dict[str, Any]) -> None:
-                obj_type = obj_config.get("type_id")
-                tool_prefix = obj_config.get("tool_prefix")
-                display_name = obj_config.get("display_name", obj_type)
-                namespace = obj_config.get("namespace", "")
-                
-                if not obj_type or not tool_prefix:
-                    return
-                
-                logger.info(f"Loading dynamic schema for {obj_type}")
-                
-                # Build tool names
-                # Named _make_tool_name to avoid shadowing the module-level build_tool_name import
-                def _make_tool_name(operation: str) -> str:
-                    if namespace:
-                        return f"{namespace}_{operation}_{tool_prefix}"
-                    return f"{operation}_{tool_prefix}"
-                
-                # Load type definition (this will cache it in schema_builder)
-                type_def = await self.schema_builder.get_type_definition(obj_type)
-                
-                if not type_def:
-                    logger.warning(f"Could not load type definition for {obj_type}, skipping schema update")
-                    return
-                
-                # Extract and store minimal relationship metadata in config for catalog
-                # This allows catalog to show relationships without making API calls
-                try:
-                    associations = type_def.get("associations", [])
-                    if isinstance(associations, dict):
-                        associations = associations.get("associations", [])
-                    
-                    relationships = []
-                    for assoc in associations:
-                        if not assoc.get("enabled", True):
-                            continue
-                        rel_type = assoc.get("relationship", "")
-                        target_type = assoc.get("name", "")
-                        if target_type and rel_type in ["Parent", "Child"]:
-                            relationships.append({
-                                "target_type": target_type,
-                                "direction": rel_type.lower()
-                            })
-                    
-                    # Store in config for catalog to use
-                    obj_config["_cached_relationships"] = relationships
-                    logger.debug(f"Cached {len(relationships)} relationships for {obj_type}")
-                except Exception as e:
-                    logger.debug(f"Could not extract relationships for {obj_type}: {e}")
-                    obj_config["_cached_relationships"] = []
-                
-                # Update upsert tool schema
-                upsert_tool_name = _make_tool_name("upsert")
-                try:
-                    base_schema = await self.schema_builder.build_dynamic_schema_for_object(
-                        obj_type,
-                        display_name.lower() if display_name else tool_prefix,
-                        obj_config
-                    )
-                    upsert_schema = self.schema_builder.create_upsert_schema(
-                        base_schema,
-                        obj_type,
-                        available_types,
-                        type_def
-                    )
-                    self._update_tool_schema(upsert_tool_name, upsert_schema)
-                    logger.debug(f"Updated {upsert_tool_name} with dynamic schema")
-                except Exception as e:
-                    logger.error(f"Error building upsert schema for {obj_type}: {e}")
-                
-                # Update query tool schema
-                query_tool_name = _make_tool_name("query") + "s"
-                try:
-                    query_schema = await self.schema_builder.build_dynamic_schema_for_query_object(
-                        obj_type,
-                        obj_config
-                    )
-                    self._update_tool_schema(query_tool_name, query_schema)
-                    logger.debug(f"Updated {query_tool_name} with dynamic schema")
-                except Exception as e:
-                    logger.error(f"Error building query schema for {obj_type}: {e}")
-            
-            # Load all schemas in parallel using asyncio.gather
-            tasks = [
-                load_schema_for_type(obj_config)
-                for obj_config in self.settings.OPENPAGES_OBJECT_TYPES
-            ]
-            await asyncio.gather(*tasks)
-            
-            # Mark schemas as loaded
-            self.dynamic_schemas_loaded = True
-            self.request_processor.update_tools(self.tools)
-            self.request_processor.set_dynamic_schemas_loaded(True)
-            logger.info(f"Successfully loaded all dynamic schemas. Total tools available: {len(self.tools)}, Schema state: LOADED")
-            
-        except Exception as e:
-            logger.error(f"Error loading dynamic schemas: {e}")
-            # Re-raise the exception to fail fast on critical errors (SSL, auth, etc.)
-            raise
     
     def _update_tool_schema(self, tool_name: str, schema: Dict[str, Any]) -> None:
-        """
-        Update a tool's schema
-        
-        Args:
-            tool_name: Name of the tool to update
-            schema: New schema to apply
-        """
+        """Update a tool's schema."""
         for tool in self.tools:
             if tool["name"] == tool_name:
                 tool["inputSchema"] = schema
@@ -1341,17 +1393,7 @@ Accepts optional context variables.""",
                 break
     
     async def handle_initialize(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Handle initialize request from MCP client
-        
-        Loads base tools schema if not already loaded and delegates to request processor.
-        
-        Args:
-            params: Initialize request parameters from the client
-            
-        Returns:
-            Dict containing server capabilities and information
-        """
+        """Handle initialize request from MCP client."""
         if not self.dynamic_schemas_loaded:
             logger.debug("Loading base tools schema during initialization")
             self._load_tools_schema()
@@ -1360,95 +1402,39 @@ Accepts optional context variables.""",
         return await self.request_processor.handle_initialize(params)
     
     async def _handle_list_tools_with_schema_loading(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Internal method to handle list_tools with dynamic schema loading
-        
-        This is called by the request processor as a callback to ensure dynamic schemas
-        are loaded before returning the tools list.
-        
-        Args:
-            params: List tools request parameters
-            
-        Returns:
-            Dict containing the list of available tools with their schemas
-            
-        Raises:
-            Exception: If dynamic schema loading fails (connection errors, etc.)
-        """
+        """Internal method to handle list_tools with dynamic schema loading."""
         if not self.dynamic_schemas_loaded:
             logger.debug("Loading base tools schema")
             self._load_tools_schema()
             self.request_processor.update_tools(self.tools)
         
-        # Load dynamic schemas - this will raise an exception if it fails
-        # The exception will propagate to the client, indicating the server is not ready
         await self.load_dynamic_schemas()
         self.request_processor.update_tools(self.tools)
         
-        # Return the tools list
         logger.info(f"Returning {len(self.tools)} tools in schema")
         return {
             "tools": self.tools
         }
     
     async def handle_list_tools(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Handle list_tools request from MCP client
-        
-        Args:
-            params: List tools request parameters
-            
-        Returns:
-            Dict containing the list of available tools
-        """
+        """Handle list_tools request from MCP client."""
         return await self.request_processor.handle_list_tools(params)
     
     async def handle_call_tool(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Handle call_tool request from MCP client
-        
-        Args:
-            params: Call tool request parameters including tool name and arguments
-            
-        Returns:
-            Dict containing the tool execution result
-        """
+        """Handle call_tool request from MCP client."""
         return await self.tool_handlers.handle_call_tool(params)
     
     async def handle_shutdown(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Handle shutdown request from MCP client
-        
-        Args:
-            params: Shutdown request parameters
-            
-        Returns:
-            Empty dict acknowledging shutdown
-        """
+        """Handle shutdown request from MCP client."""
         return await self.request_processor.handle_shutdown(params)
     
     async def process_request(self, request_data: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
-        """
-        Process a JSON-RPC request - delegates to request processor
-        
-        Args:
-            request_data: The JSON-RPC request data
-            
-        Returns:
-            Tuple containing (response_data, should_exit)
-        """
+        """Process a JSON-RPC request."""
         return await self.request_processor.process_request(request_data)
     
     async def run_streamable_http(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Process an HTTP request for remote mode - delegates to request processor
-        
-        Args:
-            request_data: The JSON-RPC request data
-            
-        Returns:
-            The JSON-RPC response data
-        """
+        """Process an HTTP request for remote mode."""
         return await self.request_processor.run_streamable_http(request_data)
+
 
 # Made with Bob

@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Schema cache manager for handling RabbitMQ-based metadata change events.
 
@@ -8,10 +21,17 @@ Processes BUNDLETYPE and CONTENTTYPE metadata change events to keep
 the schema cache synchronized with OpenPages.
 """
 import asyncio
+import re
 import threading
 import time
-from typing import Optional, Dict, Any, Set, List
+from typing import Optional, Dict, Any, Set, List, Callable
 from datetime import datetime
+
+# Pre-compiled validation pattern for objectType names.
+# Allows alphanumeric, underscore, and hyphen — standard OpenPages naming.
+# Compiled once at module load so _extract_impacted_types (called on every
+# RabbitMQ delivery) never pays the re.compile() cost per message.
+_VALID_OBJECT_TYPE_RE = re.compile(r'^[A-Za-z0-9_-]{1,255}$')
 
 from src.app.cache.rabbitmq_client import RabbitMQClient, SchemaUpdateQueue
 from src.app.observability.logger import get_logger
@@ -35,35 +55,69 @@ class SchemaCacheManager:
         schema_builder,
         rabbitmq_client: RabbitMQClient,
         update_interval: int = 60,
-        resource_handlers=None
+        resource_handlers=None,
+        auth_service=None,
+        notification_callback: Optional[Callable] = None,
+        list_changed_callback: Optional[Callable] = None,
+        main_loop: Optional[asyncio.AbstractEventLoop] = None,
     ):
         """
         Initialize schema cache manager.
-        
+
         Args:
             schema_builder: SchemaBuilder instance to update
             rabbitmq_client: RabbitMQ client for receiving events
             update_interval: Interval in seconds for processing updates (default: 60)
-            resource_handlers: Optional ResourceHandlers instance for clearing formatted schema cache
+            resource_handlers: Optional ResourceHandlers instance for clearing formatted
+                schema cache
+            auth_service: Optional AuthService for resolving server credentials (CPD deployments)
+            notification_callback: Optional async callable(object_type: str) invoked
+                after each successful schema refresh.  Called via
+                asyncio.run_coroutine_threadsafe on main_loop so it runs on the FastAPI
+                event loop and can safely touch http_router state (SSE queues etc.).
+                Should send notifications/resources/updated to subscribed sessions.
+                When None, no per-type notification is sent.
+            list_changed_callback: Optional async callable() invoked after
+                _refresh_all_types_cache detects the type-list size changed.  Same
+                cross-thread dispatch pattern as notification_callback.
+                Should send notifications/resources/list_changed to all sessions.
+                When None, no list-changed notification is sent.
+            main_loop: The running FastAPI/uvicorn event loop.  Required when either
+                callback is provided; callbacks are scheduled on this loop from the
+                Schema-Cache-Updater thread.  Safe to leave None when callbacks are
+                also None (e.g. unit tests, RabbitMQ-disabled deployments).
         """
         self.schema_builder = schema_builder
         self.rabbitmq_client = rabbitmq_client
         self.update_interval = update_interval
         self.resource_handlers = resource_handlers
-        
+        self.auth_service = auth_service
+
+        # MCP resource subscription notification callbacks.
+        # Both are scheduled on main_loop from the update thread via
+        # asyncio.run_coroutine_threadsafe — never awaited directly here.
+        self._notification_callback = notification_callback
+        self._list_changed_callback = list_changed_callback
+        self._main_loop = main_loop
+
         # Event loop for async operations in update thread
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-        
+
         # Update queue
         self.update_queue = SchemaUpdateQueue()
-        
+
         # Update thread
         self.update_thread: Optional[threading.Thread] = None
         self.is_running = False
-        
+
+        # Interruptible stop signal for the update thread.
+        # stop() calls .set() to wake the thread immediately instead of waiting
+        # up to update_interval seconds for asyncio.sleep() to expire naturally.
+        self._stop_event = threading.Event()
+
         # Consumer event loop (for proper cleanup)
         self.consumer_loop: Optional[asyncio.AbstractEventLoop] = None
-        
+
         # Statistics
         self.events_received = 0
         self.events_processed = 0
@@ -71,10 +125,10 @@ class SchemaCacheManager:
         self.updates_processed = 0
         self.updates_failed = 0
         self.last_update_time: Optional[datetime] = None
-        
+
         # Set event callback on RabbitMQ client
         self.rabbitmq_client.set_event_callback(self._on_metadata_event)
-        
+
         logger.info(
             f"Schema cache manager initialized",
             extra={"update_interval": update_interval}
@@ -165,11 +219,6 @@ class SchemaCacheManager:
         impacted_types = set()
         
         try:
-            import re
-            # Basic validation pattern for objectType names
-            # Allows alphanumeric, underscore, hyphen (standard OpenPages naming)
-            valid_name_pattern = re.compile(r'^[A-Za-z0-9_-]{1,255}$')
-            
             # Navigate to details.impacted_object_types
             details = message.get('message', {}).get('details', {})
             impacted_list = details.get('impacted_object_types', [])
@@ -184,7 +233,7 @@ class SchemaCacheManager:
                 
                 # Validate objectType name format
                 if object_type:
-                    if valid_name_pattern.match(str(object_type)):
+                    if _VALID_OBJECT_TYPE_RE.match(str(object_type)):
                         impacted_types.add(object_type)
                     else:
                         logger.warning(
@@ -232,9 +281,13 @@ class SchemaCacheManager:
         try:
             while self.is_running:
                 try:
-                    # Sleep for update interval (use asyncio.sleep for graceful shutdown)
-                    self._loop.run_until_complete(asyncio.sleep(self.update_interval))
-                    
+                    # Sleep for update_interval seconds, but wake immediately if
+                    # stop() sets _stop_event.  Returns True when interrupted by
+                    # stop(), False when the full interval elapsed naturally.
+                    interrupted = self._stop_event.wait(timeout=self.update_interval)
+                    if interrupted:
+                        break
+
                     # Get pending updates
                     pending_updates = self.update_queue.get_pending_updates_sync()
                     
@@ -293,15 +346,24 @@ class SchemaCacheManager:
                 # 1. Mark as rebuilding and invalidate atomically
                 if self.resource_handlers:
                     async with self.resource_handlers._schema_cache_lock:
-                        # Mark as rebuilding to block concurrent builds
+                        # Mark as rebuilding by bare type_id so the guard in
+                        # _get_cached_schema() can match any mode variant
+                        # (cache_key is "{type_id}:{mode}", rebuilding tracks type_id).
                         self.resource_handlers._schema_rebuilding.add(object_type)
-                        
-                        # Invalidate formatted schema cache
-                        if object_type in self.resource_handlers._schema_cache:
-                            del self.resource_handlers._schema_cache[object_type]
+
+                        # Invalidate all per-mode cache entries for this type.
+                        # Keys are "{type_id}:{mode}" so a bare equality check misses them;
+                        # delete every key whose prefix matches the type_id.
+                        stale_keys = [
+                            k for k in self.resource_handlers._schema_cache
+                            if k.split(":")[0] == object_type
+                        ]
+                        for k in stale_keys:
+                            del self.resource_handlers._schema_cache[k]
+                        if stale_keys:
                             logger.debug(
-                                f"Invalidated resource_handlers cache entry",
-                                extra={"cache_key": object_type}
+                                f"Invalidated resource_handlers cache entries",
+                                extra={"invalidated_keys": stale_keys}
                             )
                 
                 # 2. Invalidate schema_builder cache (raw type definitions - sync operation)
@@ -325,6 +387,10 @@ class SchemaCacheManager:
                         f"Successfully preloaded schema for {object_type}",
                         extra={"object_type": object_type}
                     )
+                    # 3a. Notify subscribed sessions that this schema has changed.
+                    # Scheduled on the main FastAPI event loop (fire-and-forget) so
+                    # the update thread is never blocked waiting for SSE delivery.
+                    self._schedule_notification_callback(object_type)
                 except Exception as preload_error:
                     # Track as failure and log at WARNING level
                     self.updates_failed += 1
@@ -339,6 +405,9 @@ class SchemaCacheManager:
                         },
                         exc_info=True  # Include stack trace for debugging
                     )
+                    # 3b. Even when preload fails the cache entry is invalidated.
+                    # Notify subscribers so they re-fetch rather than serving stale data.
+                    self._schedule_notification_callback(object_type)
                 finally:
                     # 4. Clear rebuilding flag atomically
                     if self.resource_handlers:
@@ -371,25 +440,111 @@ class SchemaCacheManager:
         try:
             if not self.resource_handlers:
                 return
-            
+
             logger.info("Refreshing all_types cache before schema updates")
-            
+
+            # Snapshot the current type set before refresh.
+            # Use a set so that a swap (one type added, one removed in the same
+            # cycle) is detected even when the count stays equal.
+            old_types: set = set(self.resource_handlers._all_types_cache or [])
+
             # Force refresh by clearing the cache
             async with self.resource_handlers._all_types_cache_lock:
                 self.resource_handlers._all_types_cache = None
                 self.resource_handlers._all_types_cache_timestamp = None
-            
+
             # Trigger a refresh by calling the method
             await self.resource_handlers._get_all_object_types_cached()
-            
+
+            new_types: set = set(self.resource_handlers._all_types_cache or [])
             logger.info("All_types cache refreshed successfully")
-            
+
+            # Skip the broadcast when the refresh returned empty — that almost
+            # always means a transient API failure, not a real type-list change.
+            # Broadcasting 0 types would tell every agent to discard its resource
+            # list, causing unnecessary re-fetches on the next heartbeat.
+            if not new_types:
+                logger.debug(
+                    "Skipping list_changed broadcast: refreshed type list is empty "
+                    "(likely a transient API failure)"
+                )
+                return
+
+            # Broadcast only when the set of type names actually changed.
+            if new_types != old_types:
+                added = new_types - old_types
+                removed = old_types - new_types
+                logger.info(
+                    "Object type list changed, scheduling notifications/resources/list_changed",
+                    extra={"added": sorted(added), "removed": sorted(removed)},
+                )
+                self._schedule_list_changed_callback()
+
         except Exception as e:
             logger.error(
                 "Failed to refresh all_types cache",
                 exc_info=True
             )
     
+    def _schedule_notification_callback(self, object_type: str) -> None:
+        """Schedule notifications/resources/updated for object_type on the main loop.
+
+        Runs fire-and-forget via asyncio.run_coroutine_threadsafe so the
+        Schema-Cache-Updater thread is never blocked.  Exceptions from the
+        callback are logged but never re-raised here so a notification failure
+        cannot disrupt the cache refresh loop.
+
+        Args:
+            object_type: Bare object type ID, e.g. "SOXIssue".
+        """
+        if not self._notification_callback or not self._main_loop:
+            return
+        if not self._main_loop.is_running():
+            logger.warning(
+                "Cannot schedule notification_callback: main loop is not running",
+                extra={"object_type": object_type},
+            )
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                self._notification_callback(object_type), self._main_loop
+            )
+            fut.add_done_callback(
+                lambda f: logger.error(
+                    "notification_callback failed after schema refresh: %s",
+                    f.exception(),
+                    extra={"object_type": object_type},
+                ) if f.exception() else None
+            )
+        except Exception as e:
+            logger.error(
+                f"Failed to schedule notification_callback for {object_type}: {e}"
+            )
+
+    def _schedule_list_changed_callback(self) -> None:
+        """Schedule notifications/resources/list_changed on the main loop.
+
+        Same fire-and-forget pattern as _schedule_notification_callback.
+        """
+        if not self._list_changed_callback or not self._main_loop:
+            return
+        if not self._main_loop.is_running():
+            logger.warning(
+                "Cannot schedule list_changed_callback: main loop is not running",
+            )
+            return
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                self._list_changed_callback(), self._main_loop
+            )
+            fut.add_done_callback(
+                lambda f: logger.error(
+                    "list_changed_callback failed: %s", f.exception()
+                ) if f.exception() else None
+            )
+        except Exception as e:
+            logger.error(f"Failed to schedule list_changed_callback: {e}")
+
     async def _preload_schema(self, object_type: str) -> None:
         """
         Preload schema for an objectType.
@@ -400,13 +555,24 @@ class SchemaCacheManager:
             object_type: ObjectType name
         """
         try:
-            # Call the schema builder to fetch and cache the schema
-            if hasattr(self.schema_builder, 'get_type_definition'):
-                await self.schema_builder.get_type_definition(object_type)
-                logger.debug(
-                    f"Preloaded schema",
-                    extra={"object_type": object_type}
-                )
+            if not hasattr(self.schema_builder, 'get_type_definition'):
+                return
+
+            # Resolve server credentials for CPD deployments (no-op for others).
+            auth_override = None
+            if self.auth_service is not None:
+                try:
+                    _scp = self.auth_service.make_server_credential_provider()
+                    _tok = await _scp.resolve()
+                    auth_override = _tok or None
+                except Exception as _auth_err:
+                    logger.debug("Could not resolve auth for _preload_schema: %s", _auth_err)
+
+            await self.schema_builder.get_type_definition(object_type, auth_override=auth_override)
+            logger.debug(
+                f"Preloaded schema",
+                extra={"object_type": object_type}
+            )
         except Exception as e:
             logger.warning(
                 f"Failed to preload schema for {object_type}: {e}",
@@ -427,7 +593,9 @@ class SchemaCacheManager:
             return
         
         try:
-            # Start update loop first
+            # Start update loop first.
+            # Clear the stop event so a stop→start cycle doesn't exit immediately.
+            self._stop_event.clear()
             self.is_running = True
             self.update_thread = threading.Thread(
                 target=self._update_loop,
@@ -488,7 +656,11 @@ class SchemaCacheManager:
         logger.info("Stopping schema cache manager")
         
         self.is_running = False
-        
+
+        # Wake the update thread immediately so it exits without waiting for
+        # the full update_interval sleep to expire.
+        self._stop_event.set()
+
         # Stop RabbitMQ consumer on its own event loop
         if self.rabbitmq_client:
             try:

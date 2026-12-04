@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2025.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 OpenPages API Client
 Provides functionality to interact with IBM OpenPages REST API
@@ -6,11 +19,14 @@ Provides functionality to interact with IBM OpenPages REST API
 import asyncio
 import logging
 import base64
+import os
+import pathlib
 import gzip
 import time
 import json
 from typing import Any, Dict, List, Optional, Union
 import httpx  # type: ignore
+from src.app.auth.providers import OP_TOKEN_TYPE_HEADER
 from src.app.config.settings import Settings, settings
 from src.app.observability.logger import StructuredLogger, get_logger, log_method_call
 from src.app.observability.tracing import (
@@ -18,14 +34,20 @@ from src.app.observability.tracing import (
 )
 from src.app.observability import metrics as metrics_module
 from src.app.mcp.schema_builder import SchemaBuilder
+from urllib.parse import urlencode
 
 # Type annotation for better error handling
 HTTPXError = httpx.HTTPError
 
 # Rate limiting retry configuration
+# GRC_RATE_LIMIT_WINDOW_SECONDS is the fixed window used by the OpenPages GRC
+# rate limiter.  The retry logic uses exponential backoff (15 s → 30 s → …)
+# but caps the final sleep so that cumulative elapsed time just reaches the
+# window boundary — no more.  Sequence: 15 s → 30 s → 15 s = 60 s total.
 MAX_RATE_LIMIT_RETRIES = 3
-INITIAL_BACKOFF_SECONDS = 1.0
-MAX_BACKOFF_SECONDS = 10.0
+INITIAL_BACKOFF_SECONDS = 15.0
+MAX_BACKOFF_SECONDS = 60.0
+GRC_RATE_LIMIT_WINDOW_SECONDS = 60.0
 
 def is_ssl_error(error: Exception) -> bool:
     """
@@ -115,12 +137,12 @@ class OpenPagesClient:
         elif auth_type.lower() == "bearer":
             if not authentication_url:
                 raise ValueError("Authentication URL is required for bearer authentication")
-            # Detect if this is CP4D authentication by checking URL pattern
-            is_cp4d = '/icp4d-api/v1/authorize' in authentication_url
-            if is_cp4d:
-                # CP4D uses username/password
-                if not username or not password:
-                    raise ValueError("Username and password are required for CP4D authentication")
+            _settings_obj = custom_settings if custom_settings else self.settings
+            if getattr(_settings_obj, "is_cpd_deployment", lambda: False)() is True:
+                # CPD service token takes precedence; username/password only needed as fallback.
+                from src.app.auth.cpd_service_token import cpd_service_token_available
+                if not cpd_service_token_available(_settings_obj) and (not username or not password):
+                    raise ValueError("Username and password are required for CPD authentication")
             else:
                 # IBM Cloud IAM and MCSP use API key
                 if not api_key:
@@ -149,10 +171,8 @@ class OpenPagesClient:
             'Accept': 'application/json'
         }
         
-        # Detect if this is CP4D based on authentication URL
-        self.is_cp4d = False
-        if self.auth_type == "bearer" and authentication_url:
-            self.is_cp4d = '/icp4d-api/v1/authorize' in authentication_url
+        # Determine if this is a CPD deployment from the explicit setting
+        self.is_cp4d = getattr(self.settings, "is_cpd_deployment", lambda: False)() is True
         
         # Set instance name for CP4D
         self.instance_name = None
@@ -268,14 +288,17 @@ class OpenPagesClient:
         if authentication_url is None:
             raise ValueError("Authentication URL cannot be None for bearer authentication")
 
-        # Detect if this is CP4D authentication
-        auth_type = self._detect_auth_type(authentication_url)
-        
-        if auth_type == 'cp4d':
-            # For CP4D, we use username/password instead of API key
+        if getattr(self.settings, "is_cpd_deployment", lambda: False)() is True:
+            # CPD service token supplies auth per-request via auth_override;
+            # no startup token fetch needed — return "" so initialize_auth() is a no-op.
+            from src.app.auth.cpd_service_token import cpd_service_token_available
+            if cpd_service_token_available(self.settings):
+                logger.info("CPD Zen service token path active — skipping startup token fetch")
+                return ""
+            # Zen not available: fall back to username/password
             if not self.username or not self.password:
-                raise ValueError("Username and password are required for CP4D authentication")
-            # Pass empty string as api_key for CP4D (not used)
+                raise ValueError("Username and password are required for CPD authentication")
+            # Pass empty string as api_key for CPD (not used)
             token = await self.fetch_token("", authentication_url)
         else:
             # For IBM Cloud and MCSP, we need an API key
@@ -318,17 +341,17 @@ class OpenPagesClient:
             detect_auth_type, fetch_ibm_cloud_token, fetch_mcsp_token, fetch_cp4d_token
         )
 
-        auth_type = detect_auth_type(authentication_url)
-
         try:
-            if auth_type == 'cp4d':
+            if getattr(self.settings, "is_cpd_deployment", lambda: False)() is True:
                 return await fetch_cp4d_token(
                     self.username, self.password, authentication_url, self.settings.SSL_VERIFY
                 )
-            elif auth_type == 'ibm_cloud':
-                return await fetch_ibm_cloud_token(api_key, authentication_url)
-            else:  # mcsp
-                return await fetch_mcsp_token(api_key, authentication_url)
+            else:
+                auth_type = detect_auth_type(authentication_url)
+                if auth_type == 'ibm_cloud':
+                    return await fetch_ibm_cloud_token(api_key, authentication_url)
+                else:  # mcsp
+                    return await fetch_mcsp_token(api_key, authentication_url)
         except (RuntimeError, Exception) as e:
             logger.error(f"Error fetching token: {e}")
             return None
@@ -346,8 +369,11 @@ class OpenPagesClient:
                 if 'Authorization' not in self.headers:
                     logger.info("Initializing bearer authentication")
                     self.auth_header = await self._create_bearer_auth_header(self.api_key, self.authentication_url)
-                    self.headers['Authorization'] = self.auth_header
-                    logger.info("Bearer authentication initialized successfully")
+                    if self.auth_header:
+                        self.headers['Authorization'] = self.auth_header
+                        logger.info("Bearer authentication initialized successfully")
+                    else:
+                        logger.info("Bearer authentication deferred to CPD per-request provider")
                 else:
                     logger.debug("Auth was initialized by another coroutine while waiting for lock")
         else:
@@ -360,6 +386,9 @@ class OpenPagesClient:
         Args:
             auth_override: If provided, replaces the Authorization header for this request.
                           If None, uses the server's configured credentials.
+                          A ``LocalModeBearer`` additionally carries an ``op_token_type``
+                          attribute, which is emitted as the ``X-OP-Token-Type`` header so
+                          OpenPages routes the call to the consumer for that token kind.
 
         Returns:
             Headers dict for the request
@@ -367,6 +396,13 @@ class OpenPagesClient:
         if auth_override:
             headers = self.headers.copy()
             headers['Authorization'] = auth_override
+            # Bearer-carried token kind (see auth.providers.LocalModeBearer). Plain str
+            # bearers are IdP-issued, have no such attribute, and are unaffected. Note
+            # redeem_ticket passes auth_override=None, so the redeem call never sets this
+            # header — it must keep going through the deployment's server-credential path.
+            token_type = getattr(auth_override, 'op_token_type', None)
+            if token_type:
+                headers[OP_TOKEN_TYPE_HEADER] = token_type
             return headers
         else:
             await self.initialize_auth()
@@ -511,11 +547,20 @@ class OpenPagesClient:
                                 # If not a number, might be HTTP date - use default backoff
                                 pass
                         
-                        # Implement retry loop with exponential backoff
+                        # Implement retry loop with exponential backoff.
+                        # Cumulative elapsed time is tracked so the final sleep is
+                        # only as long as needed to reach the GRC window boundary —
+                        # not a full extra 60 s on top.  e.g. after waiting 45 s
+                        # across retries 1 and 2, retry 3 waits only 15 s (60 − 45).
+                        cumulative_waited = 0.0
                         for retry_attempt in range(1, MAX_RATE_LIMIT_RETRIES + 1):
-                            # Calculate backoff with exponential increase
-                            current_backoff = min(backoff_time * (2 ** (retry_attempt - 1)), MAX_BACKOFF_SECONDS)
-                            
+                            # Exponential step, capped so we never exceed the window
+                            raw_backoff = backoff_time * (2 ** (retry_attempt - 1))
+                            # Only wait the remaining window time on the last retry
+                            remaining_window = max(0.0, GRC_RATE_LIMIT_WINDOW_SECONDS - cumulative_waited)
+                            current_backoff = min(raw_backoff, remaining_window, MAX_BACKOFF_SECONDS)
+                            cumulative_waited += current_backoff
+
                             logger.warning(
                                 f"Received 429 Rate Limit for {method} {url}, "
                                 f"retry {retry_attempt}/{MAX_RATE_LIMIT_RETRIES} after {current_backoff:.2f}s"
@@ -604,6 +649,11 @@ class OpenPagesClient:
                                 self.auth_header = await self._create_bearer_auth_header(
                                     self.api_key, self.authentication_url
                                 )
+                                if not self.auth_header:
+                                    # Empty means CPD service token mode — tokens come via
+                                    # auth_override, not cached here. Propagate the 401.
+                                    logger.warning("Bearer token refresh returned empty; propagating 401")
+                                    raise
                                 self.headers['Authorization'] = self.auth_header
                                 logger.info("Bearer token refreshed after 401")
                             else:
@@ -706,7 +756,7 @@ class OpenPagesClient:
         api_path = self._get_api_path("/api/v2/query")
         full_url = f"{self.base_url}{api_path}"
         logger.info(f"OpenPages API Query Request: {full_url}")
-        logger.info(f"Request Body: {request_body}")
+        logger.info(msg=f"Request Body: {request_body}")
 
         # Use _request_with_auth_retry for reactive 401 handling and auth_override support
         try:
@@ -715,14 +765,14 @@ class OpenPagesClient:
             )
             response_json = response.json()
             
-            # Log response type and structure at debug level (not info — fires on every query)
-            logger.debug(f"Query response type: {type(response_json)}")
+            # Always log response type and structure for debugging
+            logger.info(f"Query response type: {type(response_json)}")
             if isinstance(response_json, dict):
-                logger.debug(f"Query response keys: {list(response_json.keys())}")
+                logger.info(f"Query response keys: {list(response_json.keys())}")
             elif isinstance(response_json, list):
-                logger.debug(f"Query response is a list with {len(response_json)} items")
+                logger.info(f"Query response is a list with {len(response_json)} items")
                 if response_json:
-                    logger.debug(f"First item type: {type(response_json[0])}")
+                    logger.info(f"First item type: {type(response_json[0])}")
 
             # Log the response, but truncate if too large
             if settings.DEBUG:
@@ -747,7 +797,7 @@ class OpenPagesClient:
 
     async def redeem_ticket(self, ticket: str) -> Dict[str, Any]:
         """
-        Redeem an embedded-chat auth ticket against OpenPages (auth type 3, internal).
+        Redeem an embedded-chat auth ticket against OpenPages (auth type 4, internal).
 
         This is the ONE sanctioned use of the MCP server's own OpenPages server
         credentials for an outbound call: it is an internal MCP→OP call, not a user
@@ -768,7 +818,10 @@ class OpenPagesClient:
             ticket: The opaque ticket presented by the embedded chat.
 
         Returns:
-            Minimal redeem response ``{"mode": "access_token"|"isv"|"iam", "refreshArtifact": "..."}``.
+            Minimal redeem response
+            ``{"mode": "local"|"access_token"|"isv"|"iam", "refreshArtifact": "..."}``.
+            ``local`` is an OpenPages-minted, Liberty-signed user JWT (SaaS); the others
+            are IDP-issued and predate it.
 
         Raises:
             RuntimeError: If the redeem call fails (expired/unknown ticket, network).
@@ -776,11 +829,6 @@ class OpenPagesClient:
         api_path = self._get_api_path("/api/v2/token/redeemTicket")
         full_url = f"{self.base_url}{api_path}"
         # Never log the ticket value itself.
-        # OTEL NOTE: This endpoint sends {"ticket": <value>} in the request body.
-        # Do NOT enable request-body capture (e.g. opentelemetry-instrumentation-httpx
-        # body hooks or vendor agents with http.request.body capture) for this URL, as
-        # it would export the ticket to the telemetry backend.  If body capture is
-        # globally enabled, add this URL to the exclusion list of your OTEL SDK config.
         logger.debug(f"Redeeming embedded-chat ticket at {full_url}")
 
         try:
@@ -829,6 +877,7 @@ class OpenPagesClient:
     async def get_object_count(
         self,
         object_type: str,
+        library_path: Optional[str] = None,
         auth_override: Optional[str] = None,
         filter_field: Optional[Union[str, List[str]]] = None,
         filter_value: Optional[Union[str, List[str]]] = None
@@ -914,12 +963,15 @@ class OpenPagesClient:
             statement = f"SELECT COUNT(*) FROM [{object_type}]"
             
             # Add filters if provided
-            if filter_fields and filter_values:
+            if (filter_fields and filter_values) or (library_path):
                 conditions = []
                 for field, value in zip(filter_fields, filter_values):
                     # Escape single quotes in value to prevent SQL injection
                     escaped_value = value.replace("'", "''")
                     conditions.append(f"[{field}] = '{escaped_value}'")
+                
+                if library_path:
+                    conditions.append(f" [Location] LIKE '{library_path}%' ")
                 
                 statement += " WHERE " + " AND ".join(conditions)
             
@@ -965,6 +1017,113 @@ class OpenPagesClient:
             # Return 0 on error, caller can handle appropriately
             return 0
 
+    async def fetch_all_business_entities(
+        self,
+        tenant_id: str,
+        business_entity_type: str = "SOXBusEntity",
+        page_size: int = 300,
+        auth_override: Optional[str] = None
+    ) -> List[Dict[str, str]]:
+        """Fetch ALL business entities from OpenPages with automatic pagination.
+        
+        This method queries OpenPages for business entities (SOXBusEntity objects)
+        that the user has access to, following pagination links until all pages
+        are fetched. These business entity IDs are then used to filter similarity
+        search results in Redis.
+        
+        Args:
+            tenant_id: Tenant ID to filter by
+            business_entity_type: OpenPages object type to query (default: "SOXBusEntity")
+            page_size: Records per page (default: 300)
+            auth_override: Optional auth header override
+        
+        Returns:
+            List of dicts with 'id' and 'name' keys
+            Example: [{"id": "2005", "name": "Library"}, {"id": "2007", "name": "RCM"}]
+        """
+        query = f"SELECT [Resource ID], [Name] FROM [{business_entity_type}]"
+        # Note: tenant_id is part of the URL, not a queryable field in OpenPages
+        # The connection is already scoped to the tenant via the base URL
+        
+        all_entities = []
+        skip_count = 0
+        
+        logger.info(f"Fetching business entities (tenant scoped via URL: {tenant_id})")
+        
+        while True:
+            # Fetch one page
+            result = await self.query(
+                statement=query,
+                offset=skip_count,
+                limit=page_size,
+                auth_override=auth_override
+            )
+            
+            # Debug: log the result type and structure
+            logger.debug(f"Query result type: {type(result)}")
+            if isinstance(result, dict):
+                logger.debug(f"Query result keys: {result.keys()}")
+            
+            # Extract records from rows
+            if not isinstance(result, dict):
+                logger.error(f"Expected dict from query, got {type(result)}: {result}")
+                raise ValueError(f"Query returned unexpected type: {type(result)}")
+            
+            rows = result.get("rows", [])
+            logger.info(f"Found {len(rows)} rows in response")
+            
+            if rows:
+                logger.debug(f"First row type: {type(rows[0])}")
+                logger.debug(f"First row content: {rows[0]}")
+            
+            for idx, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    logger.warning(f"Row {idx} is not a dict: {type(row)}, content: {row}")
+                    continue
+                
+                logger.debug(f"Row {idx} keys: {row.keys()}")
+                fields = row.get("fields", {})
+                logger.debug(f"Fields type: {type(fields)}, content: {fields}")
+                
+                if isinstance(fields, dict):
+                    field_list = fields.get("field", [])
+                elif isinstance(fields, list):
+                    field_list = fields
+                else:
+                    logger.warning(f"Unexpected fields type: {type(fields)}")
+                    continue
+                
+                field_dict = {}
+                for f in field_list:
+                    if isinstance(f, dict):
+                        field_dict[f.get("name", "")] = f.get("value", "")
+                
+                all_entities.append({
+                    "id": str(field_dict.get("Resource ID", "")),
+                    "name": str(field_dict.get("Name", ""))
+                })
+            
+            # Check for next page
+            links = result.get("links", [])
+            next_link = next((l for l in links if l.get("rel") == "next"), None)
+            
+            if not next_link:
+                break  # No more pages
+            
+            # Extract skip_count from next link URL
+            import re
+            match = re.search(r'skipCount=(\d+)', next_link["href"])
+            if match:
+                skip_count = int(match.group(1))
+            else:
+                # Fallback: increment by page_size
+                skip_count += page_size
+            
+            logger.info(f"Pagination: fetched {len(rows)} rows, total so far: {len(all_entities)}")
+        
+        logger.info(f"Completed pagination: fetched {len(all_entities)} total business entities")
+        return all_entities
+    
     @log_method_call(log_args=True, level=logging.DEBUG)
     async def get_content(self, resource_id: str, auth_override: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -1098,6 +1257,63 @@ class OpenPagesClient:
             logger.error(f"Request error updating content: {e}")
             raise
     
+    @log_method_call(log_args=False, level=logging.DEBUG)
+    async def bulk_update_contents(
+        self,
+        objects: List[Dict[str, Any]],
+        auth_override: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Update multiple content objects in a single API call.
+
+        Uses POST /api/v2/contents/bulk with a ``create_objects`` payload.
+        Update-by-ID is expressed by setting the ``path`` field of each entry
+        to the existing object's resource ID — the API updates the object rather
+        than creating a duplicate (keys: ``path``, ``type_definition_id``,
+        ``description``, ``fields``).
+
+        Args:
+            objects: List of object dicts to update in bulk.
+            auth_override: Optional auth header override for per-request auth.
+
+        Returns:
+            Response JSON from the bulk endpoint, or an empty dict on an
+            empty response body.
+        """
+        logger.info(f"Bulk-updating {len(objects)} content object(s)")
+
+        api_path = self._get_api_path("/api/v2/contents/bulk")
+        url = f"{self.base_url}{api_path}"
+        payload = {"create_objects": objects}
+
+        logger.debug(f"OpenPages API Bulk Update Content Request: {url}")
+
+        timeout = getattr(self.settings, "RISK_BULK_TIMEOUT", 300.0)
+
+        try:
+            response = await self._request_with_auth_retry(
+                "POST", url, auth_override=auth_override, json=payload, timeout=timeout
+            )
+            response_json = response.json() if response.text else {}
+
+            if settings.DEBUG:
+                logger.debug(f"OpenPages API Bulk Update Content Response Status: {response.status_code}")
+                response_str = str(response_json)
+                if len(response_str) > 1000:
+                    logger.debug(f"Response Body (truncated): {response_str[:1000]}...")
+                else:
+                    logger.debug(f"Response Body: {response_json}")
+
+            return response_json
+        except httpx.HTTPStatusError as e:
+            logger.error(f"HTTP status error in bulk update: {e}")
+            logger.error(f"Response status: {e.response.status_code}")
+            logger.error(f"Response body: {e.response.text}")
+            raise
+        except httpx.RequestError as e:
+            logger.error(f"Request error in bulk update: {e}")
+            raise
+
     async def get_current_user(self, auth_override: Optional[str] = None) -> Optional[str]:
         """
         Get the current authenticated user's information
@@ -1197,6 +1413,77 @@ class OpenPagesClient:
     
     
     
+    async def check_allowed_to_create_types(
+        self,
+        types: Optional[str] = None,
+        user: Optional[str] = None,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Check whether the authenticated user (or the specified user) is allowed to
+        create objects of the given GRC type(s).
+
+        Calls:  GET /api/v2/contents/permissions/allowedtocreatetypes
+                    ?user=<user>          (omitted when None → current user)
+                    &types=<types>        (omitted when None → all types returned)
+
+        Args:
+            types: Comma-separated type names or IDs to check (e.g. ``"SOXRisk"``).
+                   Defaults to ``None``, which returns all types the user can create.
+            user:  Username to check. Defaults to ``None``, which checks the current
+                   authenticated user (derived from the bearer token).
+            auth_override: Optional per-request auth header.
+
+        Returns:
+            The raw JSON response from OpenPages::
+
+                {
+                    "allowedtocreatetypes": ["SOXTask", "Waiver", ...]
+                }
+
+            The value is a list of type name strings the user may create.
+            If the user cannot create any of the requested type(s) the list
+            will not contain them.
+
+        Raises:
+            httpx.HTTPStatusError: If the API request fails.
+            httpx.RequestError:    If there is a network error.
+        """
+        params: Dict[str, str] = {}
+        if user is not None:
+            params["user"] = user
+        if types is not None:
+            params["types"] = types
+        
+        endpoint = "/api/v2/contents/permissions/allowedtocreatetypes"
+        if params:
+            endpoint = f"{endpoint}?{urlencode(params)}"
+
+        api_path = self._get_api_path(endpoint)
+        url = f"{self.base_url}{api_path}"
+
+        logger.info(f"Checking allowed-to-create-types (types={types!r}, user={user!r})")
+        logger.debug(f"OpenPages API Allowed-to-create-types Request: {url}")
+
+        try:
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            response_json = response.json()
+
+            if settings.DEBUG:
+                logger.debug(f"OpenPages API Allowed-to-create-types Response: {response_json}")
+
+            return response_json
+        except httpx.HTTPStatusError as e:
+            logger.error(f"HTTP status error checking allowed-to-create-types: {e}")
+            logger.error(f"Response status: {e.response.status_code}")
+            logger.error(f"Response body: {e.response.text}")
+            raise
+        except httpx.RequestError as e:
+            logger.error(f"Request error checking allowed-to-create-types: {e}")
+            raise
+
     async def get_type_definition(self, type_name: str, auth_override: Optional[str] = None) -> Dict[str, Any]:
         """
         Get type definition information from OpenPages
@@ -1495,13 +1782,22 @@ class OpenPagesClient:
             return None
 
     @log_method_call(log_args=True, level=logging.DEBUG)
-    async def delete_content(self, resource_id: str, auth_override: Optional[str] = None) -> Dict[str, Any]:
+    async def delete_content(
+        self,
+        resource_id: str,
+        auth_override: Optional[str] = None,
+        ai_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         """
         Delete content from OpenPages
 
         Args:
             resource_id: Resource ID of the content to delete
             auth_override: Optional auth header override for per-request auth
+            ai_context: Optional resolved AI provenance object. Sent as the DELETE
+                request body, which is how DELETE /v2/contents/{id} accepts it
+                (see backlog #61914). Omitted entirely when None so an unaudited
+                delete goes out with no body at all, exactly as before.
 
         Returns:
             Response data from the delete operation
@@ -1512,9 +1808,13 @@ class OpenPagesClient:
         url = f"{self.base_url}{api_path}"
         logger.debug(f"OpenPages API Delete Content Request: {url}")
 
+        request_kwargs: Dict[str, Any] = {}
+        if ai_context:
+            request_kwargs["json"] = {"ai_context": ai_context}
+
         try:
             response = await self._request_with_auth_retry(
-                "DELETE", url, auth_override=auth_override, timeout=30.0
+                "DELETE", url, auth_override=auth_override, timeout=30.0, **request_kwargs
             )
 
             # For DELETE operations, the response might be empty
@@ -1606,9 +1906,11 @@ class OpenPagesClient:
         logger.debug(f"Copy payload: {payload}")
         
         try:
-            #Increased timeout for batch copy operations to prevent premature timeouts
+            # Timeout is configurable via RISK_COPY_TIMEOUT (default 300s) to accommodate
+            # single-shot payloads that may contain many risks.
+            timeout = getattr(self.settings, "RISK_COPY_TIMEOUT", 300.0)
             response = await self._request_with_auth_retry(
-                "PUT", url, auth_override=auth_override, json=payload, timeout=90.0
+                "PUT", url, auth_override=auth_override, json=payload, timeout=timeout
             )
             
             # Parse response
@@ -1884,3 +2186,621 @@ class OpenPagesClient:
                 "failed": len(associations),
                 "error": str(e)
             }
+    
+    @log_method_call(log_args=True, level=logging.DEBUG)
+    async def fetch_risks_with_fallback(
+        self,
+        name_filter: Optional[str] = None,
+        library_path: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+        auth_override: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Fetch risks with custom library support and SOXRisk fallback.
+        
+        Logic:
+        1. Try to get custom risk library configuration
+        2. If configured, query risks from custom library
+        3. If custom library has risks, return them
+        4. Otherwise, fallback to SOXRisk query
+        
+        Args:
+            name_filter: Optional name filter to search for specific risks
+            limit: Maximum number of results
+            offset: Starting position for pagination (default: 0)
+            auth_override: Optional auth header override for per-request auth
+        
+        Returns:
+            List of risk objects (from custom library or SOXRisk)
+        """
+        
+        # Step 2: If configured, try to query from custom library
+        if library_path:
+            custom_risks = await self.query_risks_from_custom_library(
+                library_path=library_path,
+                name_filter=name_filter,
+                risk_type='Library',
+                limit=limit,
+                offset=offset,
+                auth_override=auth_override
+            )
+            
+            # Step 3: If custom library has risks, return them
+            if custom_risks:
+                logger.info(f"Using {len(custom_risks)} risks from custom library")
+                return custom_risks
+            else:
+                logger.info("Custom library is empty, falling back to SOXRisk")
+        else:
+            logger.info("Custom library not configured, using SOXRisk")
+        
+        # Step 4: Fallback to SOXRisk
+        logger.info("Fetching risks from SOXRisk (fallback)")
+        sox_risks = await self.query_risks(
+            name_filter=name_filter,
+            risk_type='Library',
+            limit=limit,
+            offset=offset,
+            auth_override=auth_override
+        )
+        
+        # Mark these as from SOXRisk fallback
+        for risk in sox_risks:
+            risk['_source'] = 'SOXRisk'
+        
+        logger.info(f"Using {len(sox_risks)} risks from SOXRisk (fallback)")
+        return sox_risks
+
+    async def query_risks(
+        self,
+        name_filter: Optional[str] = None,
+        risk_type: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+        auth_override: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Query SOXRisk objects from OpenPages.
+        Retrieves all fields and returns the complete risk objects.
+        
+        Args:
+            name_filter: Optional name filter to search for specific risks
+            risk_type: Optional risk type filter 
+            limit: Maximum number of results
+            offset: Starting position for pagination (default: 0)
+            auth_override: Optional auth header override for per-request auth
+        
+        Returns:
+            List of SOXRisk objects with all fields
+        """
+        
+        # Use SELECT * to get all fields (avoids field name issues)
+        statement = "SELECT [Resource ID],[Name],[Description],[OPSS-Risk:Reference URL],[watsonx-risk:Risk Category] FROM [SOXRisk]"
+        
+        # Build WHERE conditions
+        conditions = []
+        if name_filter:
+            conditions.append(f"[Name] LIKE '%{name_filter}%'")
+        if risk_type:
+            conditions.append(f" [watsonx-risk:Type] = '{risk_type}' ")
+        
+        if conditions:
+            statement += " WHERE " + " AND ".join(conditions)
+
+        statement += " ORDER BY [Resource ID] "
+        
+        logger.info(f"Querying SOXRisk with statement: {statement}, offset: {offset}, limit: {limit}")
+        result = await self.query(statement, offset=offset, limit=limit, auth_override=auth_override)
+        risks = result.get('rows', [])
+        
+        # Add type information to each risk
+        for risk in risks:
+            risk['_object_type'] = 'SOXRisk'
+        
+        logger.info(f"Found {len(risks)} SOXRisk objects")
+        return risks
+    
+    async def get_custom_risk_library_config(self, auth_override: Optional[str] = None) -> Optional[str]:
+        """
+        Fetch custom risk library location from OpenPages configuration settings.
+        
+        Args:
+            auth_override: Optional auth header override for per-request auth
+        
+        Returns:
+            Library path (e.g., '/Library/MRG/AI Risk Library') or None if not configured
+        """
+        
+        from urllib.parse import quote
+        
+        # Get the setting path from settings
+        setting_path = self.settings.RISK_LIBRARY_SETTING_PATH
+        encoded_path = quote(setting_path, safe='')
+        
+        # Use _get_api_path to construct the correct API path
+        api_path = self._get_api_path(f"/api/v2/configuration/settings/{encoded_path}")
+        url = f"{self.base_url}{api_path}"
+        
+        try:
+            logger.info(f"Fetching custom risk library configuration from: {setting_path}")
+            # Use _request_with_auth_retry to properly handle auth_override
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            
+            config_data = response.json()
+            library_path = config_data.get('value')
+            
+            if library_path:
+                logger.info(f"Custom risk library configured at: {library_path}")
+            else:
+                logger.info("Custom risk library not configured (value is None/empty)")
+            
+            return library_path
+                
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404:
+                logger.info("Custom risk library configuration setting not found (404)")
+            else:
+                logger.error(f"HTTP error fetching custom library config: {e.response.status_code} - {e.response.text}")
+            return None
+        except Exception as e:
+            logger.error(f"Error fetching custom risk library configuration: {e}")
+            return None
+
+    async def query_risks_from_custom_library(
+        self,
+        library_path: str,
+        name_filter: Optional[str] = None,
+        risk_type: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+        auth_override: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """
+        Query risks from custom library with Location filter.
+        
+        Args:
+            library_path: The folder path of the custom library (e.g., '/Library/MRG/AI Risk Library')
+            name_filter: Optional name filter to search for specific risks
+            risk_type: Optional risk type filter 
+            limit: Maximum number of results
+            offset: Starting position for pagination (default: 0)
+            auth_override: Optional auth header override for per-request auth
+        
+        Returns:
+            List of risk objects from the custom library
+        """
+        
+        # Build query with Location LIKE filter
+        # Note: Risks are stored with full path including risk name, so we use LIKE with %
+        statement = f"SELECT [Resource ID],[Name],[Description],[OPSS-Risk:Reference URL],[watsonx-risk:Risk Category] FROM [SOXRisk] WHERE [Location] LIKE '{library_path}%' "
+        
+        # Add name filter if provided
+        if name_filter:
+            statement += f" AND [Name] LIKE '%{name_filter}%'"
+        if risk_type:
+            statement += f" AND [watsonx-risk:Type] = '{risk_type}' "
+        
+        statement += " ORDER BY [Resource ID] "
+        
+        logger.info(f"Querying risks from custom library: {library_path}, offset: {offset}, limit: {limit}")
+        logger.debug(f"Query statement: {statement}")
+        result = await self.query(statement, offset=offset, limit=limit, auth_override=auth_override)
+        risks = result.get('rows', [])
+        
+        # Add type information to each risk
+        for risk in risks:
+            risk['_object_type'] = 'SOXRisk'
+            risk['_source'] = 'CustomLibrary'
+        
+        logger.info(f"Found {len(risks)} risks in custom library")
+        return risks
+
+    async def check_risk_association_support(self, object_type: str, auth_override: Optional[str] = None, schema_builder: Optional[SchemaBuilder] = None) -> bool:
+        """Check if an object type supports Risk associations.
+        
+        This method queries the OpenPages schema to determine if the specified
+        object type has a parent or child association with SOXRisk objects.
+        
+        Args:
+            object_type: The OpenPages type name (e.g., 'Register', 'SOXControl', 'SOXIssue')
+            auth_override: Optional auth header override for per-request auth
+            
+        Returns:
+            True if the object type supports Risk associations, False otherwise
+            
+        Example:
+            >>> supports_risk = await self.check_risk_association_support('Register')
+            >>> # Returns True if Register can be associated with SOXRisk
+        """
+        try:
+            logger.info(f"Checking if {object_type} supports Risk associations")
+            
+            # Load the type definition for downstream validation logic that
+            # expects the full schema (including fields such as 'id').
+            if schema_builder:
+                schema = await schema_builder.get_type_definition(
+                    object_type,
+                    auth_override=auth_override,
+                )
+            else:
+                schema = await self.get_type_definition(
+                    object_type,
+                    auth_override=auth_override,
+                )
+            
+            if not schema:
+                logger.warning(f"Could not fetch schema for {object_type}")
+                return False
+            
+            # Get associations from type definition (it's a flat array)
+            associations = schema.get("associations", [])
+            
+            # Debug logging: Print full associations object
+            logger.info(f"Full associations object for {object_type}:")
+            logger.info(json.dumps(associations, indent=2))
+            
+            # If associations is a dict (shouldn't be, but handle it), try to get the array
+            if isinstance(associations, dict):
+                associations = associations.get("associations", [])
+            
+            if not associations:
+                logger.info(f"{object_type} has no associations defined")
+                return False
+            
+            # Check ONLY Child relationships where SOXRisk is the child
+            # This means the object_type can have SOXRisk objects as children
+            for assoc in associations:
+                # Skip disabled associations
+                if not assoc.get("enabled", True):
+                    continue
+                
+                relationship_type = assoc.get("relationship", "")
+                associated_type = assoc.get("name", "")
+                
+                # Only check Child relationships (object can have SOXRisk as children)
+                if relationship_type == "Child" and associated_type == "SOXRisk":
+                    logger.info(f"✓ {object_type} supports Risk associations (SOXRisk is a child)")
+                    return True
+            
+            logger.info(f"{object_type} does not support Risk associations (no Child relationship to SOXRisk)")
+            return False
+            
+        except Exception as e:
+            logger.error(f"Error checking Risk association support for {object_type}: {e}", exc_info=True)
+            return False
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Rules Engine
+    # ──────────────────────────────────────────────────────────────────────────
+
+    async def trigger_rules(
+        self,
+        object_id: str,
+        object_type: Optional[str] = None,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Explicitly invoke the OpenPages rules engine against a specific object.
+
+        Args:
+            object_id: The resource ID of the OpenPages object
+            object_type: Optional object type name
+            auth_override: Optional per-request auth header
+
+        Returns:
+            Dict containing rule execution response
+        """
+        api_path = self._get_api_path("/api/v2/grc/rules/trigger")
+        url = f"{self.base_url}{api_path}"
+        payload = {"objectId": str(object_id)}
+        if object_type:
+            payload["objectType"] = object_type
+        logger.debug(f"OpenPages API Trigger Rules Request: {url} with {payload}")
+        try:
+            response = await self._request_with_auth_retry(
+                "POST", url, json_data=payload, auth_override=auth_override, timeout=30.0
+            )
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error triggering rules on object {object_id}: {e}")
+            raise
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # Workflow API methods
+    # ──────────────────────────────────────────────────────────────────────────
+
+    async def get_workflow_definitions(
+        self,
+        object_type: Optional[str] = None,
+        include_activities: bool = False,
+        name: Optional[str] = None,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        List published workflow process definitions.
+        Backs: GET /v2/workflows/definitions
+
+        The REST API matches the ``name`` query parameter against both the
+        workflow name and the workflow label (case-insensitive, exact match).
+        Callers can pass whichever form the user typed — no client-side
+        disambiguation is required.
+
+        Args:
+            object_type: Optional GRC object type name or ID to filter by (single value only)
+            include_activities: Whether to include stages and transitions (default False —
+                                fetch lightweight name/ID listings by default; pass True
+                                only when stage or transition detail is actually needed)
+            name: Workflow name or label to filter by (case-insensitive).
+                  Matched server-side against both — pass whatever the user typed.
+            auth_override: Optional per-request auth header
+
+        Returns:
+            Dict with 'definitions' array
+        """
+        params_dict = {}
+        if object_type:
+            params_dict["object_type"] = object_type
+        if include_activities:
+            params_dict["include_activities"] = "true"
+        else:
+            params_dict["include_activities"] = "false"
+        if name:
+            params_dict["name"] = name
+        query_string = ("?" + urlencode(params_dict)) if params_dict else ""
+        api_path = self._get_api_path(f"/api/v2/workflows/definitions{query_string}")
+        url = f"{self.base_url}{api_path}"
+        logger.debug(f"OpenPages API Get Workflow Definitions Request: {url}")
+        try:
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error fetching workflow definitions: {e}")
+            raise
+
+    async def get_workflow_definition_by_id(
+        self,
+        definition_id: str,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch a single workflow process definition by its ID.
+        Backs: GET /v2/workflows/definitions/{id}
+
+        Args:
+            definition_id: Numeric workflow definition ID
+            auth_override: Optional per-request auth header
+
+        Returns:
+            Single workflow definition dict
+        """
+        api_path = self._get_api_path(f"/api/v2/workflows/definitions/{definition_id}")
+        url = f"{self.base_url}{api_path}"
+        logger.debug(f"OpenPages API Get Workflow Definition By ID Request: {url}")
+        try:
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error fetching workflow definition {definition_id}: {e}")
+            raise
+
+    async def search_workflow_instances(
+        self,
+        params: Optional[Dict[str, Any]] = None,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Search for active (open) workflow instances.
+        Backs: GET /v2/workflows/instances/search
+
+        NOTE: The REST layer always filters to WFActivityInstanceState=open.
+        Completed/historical instances are never returned.
+
+        Args:
+            params: Optional dict of REST API query parameters. Supported keys:
+                    user, user_role, type_definition, workflow,
+                    activity (stage name),
+                    sort_field, sort_direction, offset, limit,
+                    include_counts, group_dimension, date_interval,
+                    grc_object_id (filter to instances for a specific GRC object),
+                    show_available_transitions (requires grc_object_id; returns HTTP 400
+                    if grc_object_id is absent — callers must validate before passing)
+                    NOTE: callers should pass REST API names — the tool layer
+                    translates user-facing param names (object_type, workflow_definition,
+                    stage) to these REST names before calling this method.
+            auth_override: Optional per-request auth header
+
+        Returns:
+            Dict with 'activity_instances' array and 'paging' object.
+            When show_available_transitions=true, the response also contains an
+            'available_transitions' top-level dict keyed by activity_instance_id.
+        """
+        filtered = {k: v for k, v in params.items() if v is not None} if params else {}
+        query_string = ("?" + urlencode(filtered)) if filtered else ""
+        api_path = self._get_api_path(f"/api/v2/workflows/instances/search{query_string}")
+        url = f"{self.base_url}{api_path}"
+        logger.debug(f"OpenPages API Search Workflow Instances Request: {url}")
+        try:
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error searching workflow instances: {e}")
+            raise
+
+    async def get_workflow_instance_by_id(
+        self,
+        instance_id: str,
+        show_available_transitions: bool = False,
+        show_history: bool = False,
+        show_events: bool = False,
+        events_limit: int = 50,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch a single active workflow activity instance by its ID.
+        Backs: GET /v2/workflows/instances/{id}
+
+        Optional enrichment flags append additional blocks to the response in a
+        single round trip (cheapest → most expensive order on the server):
+          show_available_transitions — condition-evaluated transitions for current user
+          show_history               — predecessor stages (complete/cancelled) for the same process
+          show_events                — process audit event log (most recent events_limit entries)
+
+        The id must be the activity instance id of an active (open) workflow stage.
+
+        Args:
+            instance_id:                  Numeric activity instance ID
+            show_available_transitions:   Append available_transitions block
+            show_history:                 Append history block
+            show_events:                  Append events block
+            events_limit:                 Max events to return (0 = all, default 50)
+            auth_override:                Optional per-request auth header
+
+        Returns:
+            Dict — base instance fields plus any requested enrichment blocks.
+            Raises httpx.HTTPStatusError with status 404 when instance not found.
+        """
+        params = []
+        if show_available_transitions:
+            params.append("show_available_transitions=true")
+        if show_history:
+            params.append("show_history=true")
+        if show_events:
+            params.append("show_events=true")
+            params.append(f"events_limit={events_limit}")
+        query = ("?" + "&".join(params)) if params else ""
+        api_path = self._get_api_path(f"/api/v2/workflows/instances/{instance_id}{query}")
+        url = f"{self.base_url}{api_path}"
+        logger.debug(f"OpenPages API Get Workflow Instance By ID Request: {url}")
+        try:
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error fetching workflow instance {instance_id}: {e}")
+            raise
+
+    async def get_workflow_definition_schema(
+        self,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch the workflow definition JSON Schema document.
+        Backs: GET /v2/schema?schema_type=workflow_definition
+
+        Returns a nested JSON Schema derived from POJO annotations on
+        WFProcessDefinitionType — field names, types, descriptions, and
+        allowed enum values for definitions, activities, transitions, and actions.
+
+        Args:
+            auth_override: Optional per-request auth header
+
+        Returns:
+            Dict containing the JSON Schema document
+        """
+        api_path = self._get_api_path("/api/v2/schema?schema_type=workflow_definition")
+        url = f"{self.base_url}{api_path}"
+        logger.debug(f"OpenPages API Get Workflow Definition Schema Request: {url}")
+        try:
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error fetching workflow definition schema: {e}")
+            raise
+
+    async def get_workflow_instance_schema(
+        self,
+        auth_override: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch the workflow instance JSON Schema document.
+        Backs: GET /v2/schema?schema_type=workflow_instance
+
+        Returns a nested JSON Schema derived from WFActivityInstanceEnrichedType.
+        Describes all fields on a single workflow instance including:
+          - Base fields: id, status, criticality, due_date, assignees,
+            process_start_date, process_due_date, grc_object, workflow
+          - Optional enrichment blocks: available_transitions, history, events
+            (present when show_available_transitions / show_history / show_events
+            are true on GET /v2/workflows/instances/{id})
+
+        Each element of the search result activity_instances[] has the same
+        base shape; enrichment blocks are absent in search results.
+
+        Args:
+            auth_override: Optional per-request auth header
+
+        Returns:
+            Dict containing the JSON Schema document
+        """
+        api_path = self._get_api_path("/api/v2/schema?schema_type=workflow_instance")
+        url = f"{self.base_url}{api_path}"
+        logger.debug(f"OpenPages API Get Workflow Instance Schema Request: {url}")
+        try:
+            response = await self._request_with_auth_retry(
+                "GET", url, auth_override=auth_override, timeout=30.0
+            )
+            return response.json()
+        except Exception as e:
+            logger.error(f"Error fetching workflow instance schema: {e}")
+            raise
+    async def object_name_exists(
+        self,
+        name: str,
+        object_type: str,
+        auth_override: Optional[str] = None,
+    ) -> bool:
+        """
+        Check whether an object with the given name already exists.
+
+        Args:
+            name: The object name to look up.
+            object_type: The resolved OpenPages type (e.g. 'SOXRisk', 'AuditProgram').
+            auth_override: Optional per-request auth header.
+
+        Returns:
+            True if at least one object with that name exists, False otherwise.
+        """
+        escaped_name = name.replace("'", "''")
+        statement = f"SELECT [Name] FROM [{object_type}] WHERE [Name] = '{escaped_name}'"
+        logger.debug(
+            "Checking existence of %s by name",
+            object_type,
+            extra={"object_type": object_type},
+        )
+        try:
+            result = await self.query(
+                statement,
+                offset=0,
+                limit=1,
+                auth_override=auth_override,
+            )
+            rows = result.get("rows", [])
+            exists = len(rows) > 0
+            logger.info(
+                "%s with name already exists: %s",
+                object_type,
+                exists,
+                extra={"object_type": object_type, "exists": exists},
+            )
+            return exists
+        except Exception as e:
+            logger.error(
+                "Failed to check existence of %s by name: %s",
+                object_type,
+                e,
+                exc_info=True,
+                extra={"object_type": object_type},
+            )
+            raise

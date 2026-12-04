@@ -1,6 +1,9 @@
 """Test MCP streamable HTTP transport connection"""
 import asyncio
 import sys
+import pytest
+
+pytestmark = pytest.mark.skip(reason="Manual integration test requiring a running server at http://localhost:8000/mcp")
 
 print("Starting test...", flush=True)
 
@@ -32,5 +35,6 @@ async def test():
         import traceback
         traceback.print_exc()
 
-asyncio.run(test())
-print("Test complete.", flush=True)
+if __name__ == "__main__":
+    asyncio.run(test())
+    print("Test complete.", flush=True)

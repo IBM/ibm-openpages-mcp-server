@@ -16,6 +16,14 @@ from src.app.config.settings import Settings
 
 class TestConfigurationRobustness:
     """Test that configuration handles missing and invalid settings gracefully"""
+
+    @pytest.fixture(autouse=True)
+    def clean_env(self, monkeypatch):
+        for name in ("OPENPAGES_BASE_URL", "OPENPAGES_USERNAME", "OPENPAGES_PASSWORD",
+                     "OPENPAGES_AUTHENTICATION_TYPE", "OPENPAGES_APIKEY",
+                     "OPENPAGES_AUTHENTICATION_URL", "CLOUD_PROVIDER",
+                     "MCSP_IAM_URL", "OPENPAGES_INSTANCE_ID"):
+            monkeypatch.delenv(name, raising=False)
     
     def test_minimal_valid_config_basic_auth(self):
         """Test with minimal valid configuration for basic auth"""
@@ -45,7 +53,7 @@ class TestConfigurationRobustness:
             assert settings.TRACING_ENABLED == False
             assert settings.RATE_LIMIT_ENABLED == False
             assert settings.DEFAULT_CURRENCY == "USD"
-            assert settings.SCHEMA_CACHE_MAX_SIZE == 20
+            assert settings.SCHEMA_CACHE_MAX_SIZE == 200
             assert settings.MCP_SESSION_ENFORCEMENT == False
             
         finally:
@@ -289,7 +297,7 @@ class TestConfigurationRobustness:
             assert settings.NAMESPACE == ""
             assert settings.TOOL_EXPOSURE_MODE == "ontology_based"
             assert settings.DEFAULT_CURRENCY == "USD"
-            assert settings.SCHEMA_CACHE_MAX_SIZE == 20
+            assert settings.SCHEMA_CACHE_MAX_SIZE == 200
             assert settings.SCHEMA_CACHE_TTL == 3600
             assert settings.ENABLE_MINIMAL_SCHEMA_MODE == True
             assert settings.CACHE_QUERY_EXAMPLES == True
