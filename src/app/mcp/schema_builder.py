@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Schema Builder Module
 
@@ -23,6 +36,33 @@ from collections import OrderedDict
 from src.app.mcp.context import build_context_schema
 
 logger = logging.getLogger(__name__)
+
+
+def is_title_required(type_def: Dict[str, Any]) -> bool:
+    """Return True when the given OpenPages type definition requires a Title value.
+
+    OpenPages exposes two top-level boolean flags on every type definition
+    response (``GET /api/v2/types/{TypeName}``):
+
+    * ``is_title_enabled``  – the Title field is active for this type.
+    * ``is_title_required`` – a Title value must be provided when creating
+      an object of this type.
+
+    Both must be ``True`` for the field to be considered mandatory.  We
+    intentionally do *not* inspect ``field_definitions[].required`` for the
+    "Title" entry because that flag can be ``false`` even when the type
+    enforces the title at the object level (as observed for ``Register``).
+
+    Args:
+        type_def: The raw type definition dict returned by the OpenPages API.
+
+    Returns:
+        ``True`` if title is both enabled and required, ``False`` otherwise.
+    """
+    return (
+        bool(type_def.get("is_title_enabled", False)) and
+        bool(type_def.get("is_title_required", False))
+    )
 
 
 class SchemaBuilder:
@@ -309,19 +349,12 @@ class SchemaBuilder:
             logger.error(error_msg)
             raise RuntimeError(error_msg)
         
-        # Check if title is required for this object type
-        # Look for "Title" field in field_definitions to determine if it's required
-        title_is_required = False
-        for field in type_def.get("field_definitions", []):
-            field_name = field.get("name", "")
-            if field_name == "Title":
-                title_is_required = field.get("required", False)
-                if title_is_required:
-                    logger.info(f"Title is required for {object_type}")
-                    schema["required"].append("title")
-                    # Update description to indicate it's required
-                    schema["properties"]["title"]["description"] = f"Title of the {object_label} (required)"
-                break
+        # Check if title is required for this object type using the shared helper
+        if is_title_required(type_def):
+            logger.info(f"Title is required for {object_type} (is_title_required=true)")
+            schema["required"].append("title")
+            # Update description to indicate it's required
+            schema["properties"]["title"]["description"] = f"Title of the {object_label} (required)"
         
         # Common fields to skip (already included or system fields)
         skip_fields = [

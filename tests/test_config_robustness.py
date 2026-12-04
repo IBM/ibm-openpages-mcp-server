@@ -16,6 +16,14 @@ from src.app.config.settings import Settings
 
 class TestConfigurationRobustness:
     """Test that configuration handles missing and invalid settings gracefully"""
+
+    @pytest.fixture(autouse=True)
+    def clean_env(self, monkeypatch):
+        for name in ("OPENPAGES_BASE_URL", "OPENPAGES_USERNAME", "OPENPAGES_PASSWORD",
+                     "OPENPAGES_AUTHENTICATION_TYPE", "OPENPAGES_APIKEY",
+                     "OPENPAGES_AUTHENTICATION_URL", "CLOUD_PROVIDER",
+                     "MCSP_IAM_URL", "OPENPAGES_INSTANCE_ID"):
+            monkeypatch.delenv(name, raising=False)
     
     def test_minimal_valid_config_basic_auth(self):
         """Test with minimal valid configuration for basic auth"""
@@ -36,7 +44,7 @@ class TestConfigurationRobustness:
             assert settings.OPENPAGES_PASSWORD == "testpass"
             
             # Verify optional settings have defaults
-            assert settings.HOST == "0.0.0.0"
+            assert settings.HOST == "127.0.0.1"
             assert settings.PORT == 8000
             assert settings.LOG_LEVEL == "INFO"
             assert settings.LOG_FORMAT == "json"
@@ -45,7 +53,7 @@ class TestConfigurationRobustness:
             assert settings.TRACING_ENABLED == False
             assert settings.RATE_LIMIT_ENABLED == False
             assert settings.DEFAULT_CURRENCY == "USD"
-            assert settings.SCHEMA_CACHE_MAX_SIZE == 20
+            assert settings.SCHEMA_CACHE_MAX_SIZE == 200
             assert settings.MCP_SESSION_ENFORCEMENT == False
             
         finally:
@@ -107,7 +115,34 @@ class TestConfigurationRobustness:
                 Settings(env_file=env_file)
         finally:
             os.unlink(env_file)
-    
+
+    @pytest.mark.parametrize("bad_mode", ["usr", "User1", "none"])
+    def test_invalid_auth_mode_raises_error(self, bad_mode, monkeypatch):
+        """A mistyped OPENPAGES_AUTH_MODE must stop startup, not silently select server creds"""
+        monkeypatch.delenv("OPENPAGES_AUTH_MODE", raising=False)
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.env', delete=False) as f:
+            f.write("OPENPAGES_BASE_URL=https://test.example.com\n")
+            f.write("OPENPAGES_AUTHENTICATION_TYPE=basic\n")
+            f.write("OPENPAGES_USERNAME=testuser\n")
+            f.write("OPENPAGES_PASSWORD=testpass\n")
+            f.write(f"OPENPAGES_AUTH_MODE={bad_mode}\n")
+            env_file = f.name
+
+        try:
+            with pytest.raises(ValueError, match="Configuration validation failed"):
+                Settings(env_file=env_file)
+        finally:
+            os.unlink(env_file)
+
+    def test_unrecognised_auth_mode_does_not_use_server_credentials(self):
+        """uses_server_credentials() is True only for an explicit 'server'"""
+        s = Settings.model_construct(OPENPAGES_AUTH_MODE="usr")
+        assert s.uses_server_credentials() is False
+        s = Settings.model_construct(OPENPAGES_AUTH_MODE="")
+        assert s.uses_server_credentials() is False
+        s = Settings.model_construct(OPENPAGES_AUTH_MODE=" Server ")
+        assert s.uses_server_credentials() is True
+
     def test_missing_basic_auth_credentials_raises_error(self):
         """Test that missing basic auth credentials raises validation error"""
         with tempfile.NamedTemporaryFile(mode='w', suffix='.env', delete=False) as f:
@@ -267,7 +302,7 @@ class TestConfigurationRobustness:
             assert settings.APP_NAME == "GRC MCP Server"
             assert settings.DEBUG == False
             assert settings.SERVER_MODE == "remote"
-            assert settings.HOST == "0.0.0.0"
+            assert settings.HOST == "127.0.0.1"
             assert settings.PORT == 8000
             assert settings.SSL_VERIFY == True
             assert settings.HTTP_MAX_CONNECTIONS == 20
@@ -289,7 +324,7 @@ class TestConfigurationRobustness:
             assert settings.NAMESPACE == ""
             assert settings.TOOL_EXPOSURE_MODE == "ontology_based"
             assert settings.DEFAULT_CURRENCY == "USD"
-            assert settings.SCHEMA_CACHE_MAX_SIZE == 20
+            assert settings.SCHEMA_CACHE_MAX_SIZE == 200
             assert settings.SCHEMA_CACHE_TTL == 3600
             assert settings.ENABLE_MINIMAL_SCHEMA_MODE == True
             assert settings.CACHE_QUERY_EXAMPLES == True

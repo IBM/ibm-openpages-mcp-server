@@ -41,3 +41,9 @@ wheels/
 *.egg-info/
 .installed.cfg
 *.egg
+
+# Local keystore directory and PKCS#12 files (created by manage_secrets.py init)
+secrets/
+*.p12
+*.p12.bak-*
+.env.bak-*

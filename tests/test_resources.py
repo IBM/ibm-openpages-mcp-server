@@ -1,13 +1,29 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Tests for MCP Resources Implementation
 
 This module tests the resource handlers for OpenPages object type schemas.
 """
 
+import json
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
-from src.app.mcp.resource_handlers import ResourceHandlers
+
 from src.app.config.settings import Settings
+from src.app.mcp.resource_handlers import ResourceHandlers
 
 
 @pytest.fixture
@@ -44,6 +60,7 @@ def mock_settings():
     ]
     settings.SCHEMA_CACHE_MAX_SIZE = 10
     settings.SCHEMA_CACHE_TTL = 300
+    settings.INCLUDE_ALL_OBJECT_TYPES = False
     return settings
 
 
@@ -56,6 +73,7 @@ def mock_schema_builder():
     issue_type_def = {
         "type_id": "SOXIssue",
         "localizedLabel": "Issue",
+        "description": "Issue description sentence one. Sentence two provides more detail for testing truncation behavior.",
         "field_definitions": [
             {
                 "name": "Name",
@@ -106,6 +124,7 @@ def mock_schema_builder():
     control_type_def = {
         "type_id": "SOXControl",
         "localizedLabel": "Control",
+        "description": "Control description that is intentionally long to verify the catalog trims descriptions to a consistent maximum length while still retaining useful context for downstream consumers selecting object types.",
         "field_definitions": [
             {
                 "name": "Name",
@@ -161,7 +180,7 @@ async def test_list_resources(resource_handlers):
     result = await resource_handlers.handle_list_resources({})
     
     assert "resources" in result
-    assert len(result["resources"]) == 5  # 2 docs + Catalog + 2 object types
+    assert len(result["resources"]) == 9  # 2 docs + 3 workflow resources + 2 catalogs + 2 object types
     
     # Get resources by URI for order-independent testing
     resources_by_uri = {r["uri"]: r for r in result["resources"]}
@@ -352,7 +371,7 @@ async def test_schema_content_structure_full_mode(resource_handlers):
 async def test_configuration_in_schema(resource_handlers):
     """Test that configuration is included in full mode schema JSON"""
     import json
-    
+
     # Configuration is only included in full mode
     params = {"uri": "openpages://schema/SOXIssue", "mode": "full"}
     result = await resource_handlers.handle_read_resource(params)
@@ -383,30 +402,72 @@ async def test_configuration_in_schema(resource_handlers):
     assert len(query_fields) > 0
 
 @pytest.mark.asyncio
-async def test_object_types_catalog_includes_high_level_relationships(resource_handlers):
-    """Test that the object types catalog includes a lightweight relationship summary"""
-    import json
-    
+async def test_object_types_catalog_includes_descriptions(resource_handlers, mock_schema_builder):
+    """Test that the object types catalog includes descriptions for every type"""
+    mock_schema_builder._types_with_associations = {
+        "types": [
+            {
+                "name": "SOXIssue",
+                "localized_label": "Issue",
+                "description": "Issue summary for catalog consumers."
+            },
+            {
+                "name": "SOXControl",
+                "localized_label": "Control",
+                "description": "Control description that should be returned in full for downstream consumers without truncation."
+            }
+        ]
+    }
+
     result = await resource_handlers.handle_read_resource({"uri": "openpages://catalog/object_types"})
-    
+
     assert "contents" in result
     assert len(result["contents"]) == 1
-    
+
     catalog = json.loads(result["contents"][0]["text"])
     assert "object_types" in catalog
-    
-    issue_entry = next(obj for obj in catalog["object_types"] if obj["id"] == "SOXIssue")
-    assert "relationships" in issue_entry
-    assert issue_entry["relationships"] == []
-    
-    control_entry = next(obj for obj in catalog["object_types"] if obj["id"] == "SOXControl")
-    assert "relationships" in control_entry
-    assert len(control_entry["relationships"]) == 1
-    control_rel = control_entry["relationships"][0]
-    assert control_rel["kind"] == "hierarchical"
-    assert control_rel["direction"] == "child"
-    assert control_rel["target_type"] == "SOXIssue"
-    assert "cardinality" not in control_rel
+
+    issue_entry = next(obj for obj in catalog["object_types"] if obj["name"] == "SOXIssue")
+    assert issue_entry["label"] == "Issue"
+    assert issue_entry["schema"] == "openpages://schema/SOXIssue"
+    assert "description" in issue_entry
+    assert issue_entry["description"] == "Issue summary for catalog consumers."
+
+    control_entry = next(obj for obj in catalog["object_types"] if obj["name"] == "SOXControl")
+    assert control_entry["label"] == "Control"
+    assert control_entry["schema"] == "openpages://schema/SOXControl"
+    assert "description" in control_entry
+    assert control_entry["description"] == "Control description that should be returned in full for downstream consumers without truncation."
+
+
+@pytest.mark.asyncio
+async def test_object_types_catalog_uses_empty_description_when_missing(resource_handlers, mock_schema_builder):
+    """Test that the object types catalog always emits a description key"""
+    mock_schema_builder._types_with_associations = {
+        "types": [
+            {
+                "name": "SOXIssue",
+                "localized_label": "Issue"
+            },
+            {
+                "name": "SOXControl",
+                "localized_label": "Control",
+                "description": "Control summary"
+            }
+        ]
+    }
+
+    result = await resource_handlers.handle_read_resource({"uri": "openpages://catalog/object_types"})
+    catalog = json.loads(result["contents"][0]["text"])
+
+    for entry in catalog["object_types"]:
+        assert "name" in entry
+        assert "label" in entry
+        assert "schema" in entry
+        assert "description" in entry
+
+    issue_entry = next(obj for obj in catalog["object_types"] if obj["name"] == "SOXIssue")
+    assert issue_entry["description"] == ""
 
 
 # Made with Bob

@@ -113,9 +113,13 @@ def test_object_types_json_structure():
     assert "global_settings" in config
     assert "object_types" in config
     
+    # If object_types is empty (e.g. when include_all_object_types is enabled), skip check
+    if not config["object_types"]:
+        return
+
     # Check that at least one object type uses field groups
     found_field_group = False
-    
+
     for obj_type in config["object_types"]:
         resource_fields = obj_type.get("resource_fields", {})
         type_based_query_filters = obj_type.get("type_based_query_filters", {})

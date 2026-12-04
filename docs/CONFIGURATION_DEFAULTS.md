@@ -34,7 +34,7 @@ DEBUG: bool = False
 SERVER_MODE: str = "remote"
 
 # Server settings
-HOST: str = "0.0.0.0"
+HOST: str = "127.0.0.1"  # container images set HOST=0.0.0.0 explicitly
 PORT: int = 8000
 SSL_VERIFY: bool = True
 HTTP_MAX_CONNECTIONS: int = 20

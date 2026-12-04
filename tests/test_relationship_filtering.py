@@ -15,6 +15,7 @@ async def test_relationship_filtering():
     
     # Create mock settings with only SOXControl and SOXIssue configured
     mock_settings = Settings()
+    mock_settings.INCLUDE_ALL_OBJECT_TYPES = False
     mock_settings.OPENPAGES_OBJECT_TYPES = [
         {
             "type_id": "SOXControl",
@@ -30,7 +31,7 @@ async def test_relationship_filtering():
     
     # Create mock schema builder
     class MockSchemaBuilder:
-        async def get_type_definition(self, type_name):
+        async def get_type_definition(self, type_name, *args, **kwargs):
             # Mock type definition with associations to both configured and unconfigured types
             return {
                 "localizedLabel": "Control",
@@ -80,7 +81,7 @@ async def test_relationship_filtering():
     # Build schema content
     type_def = await schema_builder.get_type_definition("SOXControl")
     obj_config = mock_settings.OPENPAGES_OBJECT_TYPES[0]
-    schema_content = resource_handlers._build_schema_content("SOXControl", type_def, obj_config)
+    schema_content = await resource_handlers._build_schema_content("SOXControl", type_def, obj_config)
     
     # Verify results
     print("=" * 80)
@@ -125,17 +126,11 @@ async def test_relationship_filtering():
         print("  ❌ SOXRisk relationship field included (should be excluded)")
     
     # Check hierarchical relationships
-    issue_hier = next((r for r in hierarchical_rels if r.get("type") == "SOXIssue"), None)
-    if issue_hier:
-        print("  ✅ SOXIssue hierarchical relationship included (configured type)")
-    else:
-        print("  ❌ SOXIssue hierarchical relationship missing (should be included)")
-    
-    risk_hier = next((r for r in hierarchical_rels if r.get("type") == "SOXRisk"), None)
-    if not risk_hier:
-        print("  ✅ SOXRisk hierarchical relationship excluded (unconfigured type)")
-    else:
-        print("  ❌ SOXRisk hierarchical relationship included (should be excluded)")
+    all_hier_types = [t for types in hierarchical_rels.values() for t in types]
+    assert "SOXIssue" in all_hier_types, "SOXIssue hierarchical relationship missing"
+    assert "SOXRisk" not in all_hier_types, "SOXRisk hierarchical relationship should be excluded"
+    print("  ✅ SOXIssue hierarchical relationship included (configured type)")
+    print("  ✅ SOXRisk hierarchical relationship excluded (unconfigured type)")
     
     print()
     print("=" * 80)

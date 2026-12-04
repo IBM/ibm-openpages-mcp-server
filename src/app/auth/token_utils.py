@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 JWT Token Utilities
 
@@ -145,4 +158,43 @@ def extract_user_id_from_user_data(user_data: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-# Made with Bob
+def extract_username_from_token(token: str) -> Optional[str]:
+    """
+    Extract username / subject from JWT token synchronously.
+    
+    Args:
+        token: JWT token string (with or without 'Bearer ' prefix)
+        
+    Returns:
+        Username / subject string or None if not found
+    """
+    if not token:
+        return None
+    try:
+        if token.startswith('Bearer '):
+            token = token[7:]
+        elif token.startswith('bearer '):
+            token = token[7:]
+        with _jwt_decode_lock:
+            decoded = jwt.decode(token, options={"verify_signature": False})
+        for field in ['sub', 'uid', 'user_id', 'username', 'name']:
+            if field in decoded and decoded[field]:
+                return str(decoded[field])
+        return None
+    except Exception:
+        return None
+
+
+def extract_username_from_user_data(user_data: Dict[str, Any]) -> Optional[str]:
+    """
+    Extract username from OpenPages user data dictionary.
+    
+    Args:
+        user_data: User data dictionary from OpenPages API
+        
+    Returns:
+        Username string or None if not found
+    """
+    if not user_data:
+        return None
+    return user_data.get("name") or user_data.get("email") or user_data.get("userId") or user_data.get("id")

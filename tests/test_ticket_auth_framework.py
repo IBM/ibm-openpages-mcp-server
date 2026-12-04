@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Tests for the 4-type MCP auth framework (Part B):
 precedence + fail-fast, env-gated fallback, TicketTokenProvider, the
@@ -12,11 +25,16 @@ import httpx
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
+from src.app.auth import cache as cache_mod
 from src.app.auth import providers as providers_mod
 from src.app.auth import token_exchange as tx_mod
 from src.app.auth.cache import TokenCache
+from src.app.auth.cpd_service_token import CpdServiceTokenError
+from src.app.auth.errors import RedeemUnauthorizedError
 from src.app.auth.providers import (
+    WLP_TOKEN_TYPE,
     AuthorizationHeaderProvider,
+    LocalModeBearer,
     PassthroughTokenProvider,
     ServerCredentialProvider,
     TicketTokenProvider,
@@ -38,8 +56,9 @@ def _jwt_bearer(exp_offset: int = 3600) -> str:
 def _make_settings(**over):
     s = MagicMock()
     s.SERVER_MODE = over.get("server_mode", "remote")
-    s.ENVIRONMENT = over.get("environment", "production")
-    s.OPENPAGES_AUTH_MODE = over.get("auth_mode", "server")
+    s.ENVIRONMENT = over.get("environment", "prod")
+    # Same default as settings.py.
+    s.OPENPAGES_AUTH_MODE = over.get("auth_mode", "user")
     # Real implementation of the shared predicate (a bare MagicMock would return truthy).
     # Auth posture is driven solely by OPENPAGES_AUTH_MODE; only "user" enforces.
     s.uses_server_credentials = lambda: s.OPENPAGES_AUTH_MODE.strip().lower() != "user"
@@ -85,8 +104,8 @@ class TestPrecedence:
 
     @pytest.mark.asyncio
     async def test_op_auth_ticket_wins_over_api_key(self, monkeypatch):
-        # New precedence: ticket (type 3) outranks API key (type 4). When both are
-        # present, the ticket is redeemed and the API key is never exchanged.
+        # The ticket outranks the API key. When both are present, the ticket is
+        # redeemed and the API key is never exchanged.
         monkeypatch.setattr(
             providers_mod, "exchange_api_key", AsyncMock(side_effect=AssertionError("api key must not be used"))
         )
@@ -160,11 +179,11 @@ class TestEnvGatedFallback:
         assert result.auth_override is None
 
     @pytest.mark.asyncio
-    async def test_default_no_artifact_uses_server_creds(self):
-        # Unset auth_mode → default "server".
+    async def test_default_no_artifact_rejected(self):
+        # Unset auth_mode → default "user".
         svc = AuthService(_make_settings())
-        result = await svc.resolve_for_request()
-        assert isinstance(result.provider, ServerCredentialProvider)
+        with pytest.raises(PassthroughAuthError):
+            await svc.resolve_for_request()
 
     @pytest.mark.asyncio
     async def test_user_mode_no_artifact_rejected(self):
@@ -201,6 +220,114 @@ class TestTicketTokenProvider:
         bearer2 = await provider.resolve()
         assert bearer2 == "Bearer usertoken"
         client.redeem_ticket.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_redeem_sends_cpd_service_token(self, monkeypatch):
+        # CPD keeps no server token on the client; the redeem must carry the service token.
+        cpd = MagicMock()
+        cpd.get_token = AsyncMock(return_value="Bearer cpd-service")
+        monkeypatch.setattr(providers_mod, "cpd_service_token_available", lambda s: True)
+        monkeypatch.setattr(providers_mod, "CpdServiceTokenProvider", lambda s, c: cpd)
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(return_value={"mode": "iam", "refreshArtifact": "ra"})
+        provider = self._provider(monkeypatch, client)
+
+        await provider.resolve()
+        client.redeem_ticket.assert_awaited_once_with("opct_abc", auth_override="Bearer cpd-service")
+
+    @pytest.mark.asyncio
+    async def test_redeem_uses_client_creds_off_cpd(self, monkeypatch):
+        # Off CPD nothing is passed, so the client's own server credentials are used.
+        monkeypatch.setattr(providers_mod, "cpd_service_token_available", lambda s: False)
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(return_value={"mode": "iam", "refreshArtifact": "ra"})
+        provider = self._provider(monkeypatch, client)
+
+        await provider.resolve()
+        client.redeem_ticket.assert_awaited_once_with("opct_abc", auth_override=None)
+
+    def _cpd(self, monkeypatch):
+        cpd = MagicMock()
+        cpd.get_token = AsyncMock(return_value="Bearer old")
+        cpd.refresh = AsyncMock(return_value="Bearer new")
+        monkeypatch.setattr(providers_mod, "cpd_service_token_available", lambda s: True)
+        monkeypatch.setattr(providers_mod, "CpdServiceTokenProvider", lambda s, c: cpd)
+        return cpd
+
+    @pytest.mark.asyncio
+    async def test_redeem_401_refreshes_cpd_token_and_retries(self, monkeypatch):
+        cpd = self._cpd(monkeypatch)
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(
+            side_effect=[RedeemUnauthorizedError("401"), {"mode": "iam", "refreshArtifact": "ra"}]
+        )
+        provider = self._provider(monkeypatch, client)
+
+        assert await provider.resolve() == "Bearer usertoken"
+        sent = [call.kwargs["auth_override"] for call in client.redeem_ticket.await_args_list]
+        assert sent == ["Bearer old", "Bearer new"]
+        cpd.refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_redeem_second_401_gives_up(self, monkeypatch):
+        cpd = self._cpd(monkeypatch)
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(side_effect=RedeemUnauthorizedError("401"))
+        provider = self._provider(monkeypatch, client)
+
+        with pytest.raises(RedeemUnauthorizedError):
+            await provider.resolve()
+        assert client.redeem_ticket.await_count == 2
+        cpd.refresh.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_redeem_401_off_cpd_is_not_retried(self, monkeypatch):
+        # Off CPD the client handles its own 401 refresh.
+        monkeypatch.setattr(providers_mod, "cpd_service_token_available", lambda s: False)
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(side_effect=RedeemUnauthorizedError("401"))
+        provider = self._provider(monkeypatch, client)
+
+        with pytest.raises(RedeemUnauthorizedError):
+            await provider.resolve()
+        client.redeem_ticket.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_redeem_other_failure_is_not_retried_on_cpd(self, monkeypatch):
+        # A bad ticket (404) says nothing about the service token.
+        cpd = self._cpd(monkeypatch)
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(side_effect=RuntimeError("OpenPages redeemTicket error (404)"))
+        provider = self._provider(monkeypatch, client)
+
+        with pytest.raises(RuntimeError, match="404"):
+            await provider.resolve()
+        client.redeem_ticket.assert_awaited_once()
+        cpd.refresh.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cpd_token_failure_is_auth_failure(self, monkeypatch):
+        cpd = self._cpd(monkeypatch)
+        cpd.get_token = AsyncMock(side_effect=CpdServiceTokenError("Cannot read /secret/path"))
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock()
+        provider = self._provider(monkeypatch, client)
+
+        with pytest.raises(PassthroughAuthError) as exc:
+            await provider.resolve()
+        assert "/secret/path" not in str(exc.value)
+        client.redeem_ticket.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cpd_token_refresh_failure_is_auth_failure(self, monkeypatch):
+        cpd = self._cpd(monkeypatch)
+        cpd.refresh = AsyncMock(side_effect=CpdServiceTokenError("CPD returned HTTP 500"))
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(side_effect=RedeemUnauthorizedError("401"))
+        provider = self._provider(monkeypatch, client)
+
+        with pytest.raises(PassthroughAuthError):
+            await provider.resolve()
 
     @pytest.mark.asyncio
     async def test_refresh_reredeems(self, monkeypatch):
@@ -248,6 +375,154 @@ class TestTicketTokenProvider:
         # second resolve hits local cache — no second redeem
         await provider.resolve()
         client.redeem_ticket.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_local_mode_uses_artifact_directly_and_tags_bearer(self, monkeypatch):
+        # SaaS local JWT (mode=local): OpenPages signed this token itself, so it is used
+        # directly with NO IDP exchange — and the bearer is tagged so OP REST calls carry
+        # the X-OP-Token-Type marker that routes them to the opLocalJwt consumer.
+        exch = AsyncMock(return_value=("should-not-be-used", 3600))
+        monkeypatch.setattr(providers_mod, "exchange_refresh_artifact", exch)
+        raw_jwt = _jwt_bearer().split(" ", 1)[1]
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(
+            return_value={"mode": "local", "refreshArtifact": raw_jwt}
+        )
+        local = TokenCache()
+        provider = TicketTokenProvider("opct_local", client, _make_settings(), local)
+
+        bearer = await provider.resolve()
+        assert bearer == f"Bearer {raw_jwt}"           # artifact used directly
+        assert isinstance(bearer, LocalModeBearer)     # ...and tagged
+        assert bearer.op_token_type == WLP_TOKEN_TYPE
+        exch.assert_not_awaited()                      # NO IDP exchange
+        assert len(local) == 1
+        # the tag must survive the cache round-trip, or the marker header vanishes
+        cached = await provider.resolve()
+        assert isinstance(cached, LocalModeBearer)
+        client.redeem_ticket.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_local_tag_survives_a_serialising_cache(self, monkeypatch):
+        # The tag must be rebuilt from the entry's own token_type field, not from the cached
+        # object's Python type. An in-process cache hands back the identical object so the
+        # subclass survives by luck; a Redis-backed one would return a bare str and the
+        # routing header would vanish with no error. Simulate that by flattening the entry.
+        monkeypatch.setattr(providers_mod, "exchange_refresh_artifact", AsyncMock())
+        raw_jwt = _jwt_bearer().split(" ", 1)[1]
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(
+            return_value={"mode": "local", "refreshArtifact": raw_jwt}
+        )
+        local = TokenCache()
+        provider = TicketTokenProvider("opct_ser", client, _make_settings(), local)
+        await provider.resolve()
+
+        entry = local._cache[provider._cache_key]
+        entry.token = str(entry.token)               # what a serialising store gives back
+        assert not isinstance(entry.token, LocalModeBearer)
+        assert entry.token_type == WLP_TOKEN_TYPE    # ...but the kind is still recorded
+
+        cached = await provider.resolve()
+        assert isinstance(cached, LocalModeBearer)
+        assert cached == f"Bearer {raw_jwt}"
+        client.redeem_ticket.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_idp_bearer_is_never_tagged_from_cache(self, monkeypatch):
+        # The inverse guard: re-tagging every cached bearer would send X-OP-Token-Type: wlp
+        # on IdP tokens and route them to the wrong Liberty consumer.
+        monkeypatch.setattr(
+            providers_mod, "exchange_refresh_artifact", AsyncMock(return_value=("Bearer idp", 3600))
+        )
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(
+            return_value={"mode": "isv", "refreshArtifact": "art"}
+        )
+        local = TokenCache()
+        provider = TicketTokenProvider("opct_idp", client, _make_settings(), local)
+
+        assert not isinstance(await provider.resolve(), LocalModeBearer)
+        assert local._cache[provider._cache_key].token_type is None
+        assert not isinstance(await provider.resolve(), LocalModeBearer)   # from cache
+
+    @pytest.mark.asyncio
+    async def test_local_mode_rejects_expired_token(self, monkeypatch):
+        # An expired local token cannot be recovered by re-redeeming the same ticket, so it
+        # must fail loudly rather than be presented to OP REST for an opaque 401.
+        monkeypatch.setattr(providers_mod, "exchange_refresh_artifact", AsyncMock())
+        expired = _jwt_bearer(exp_offset=-10).split(" ", 1)[1]
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(
+            return_value={"mode": "local", "refreshArtifact": expired}
+        )
+        provider = TicketTokenProvider("opct_exp", client, _make_settings(), TokenCache())
+
+        # PassthroughAuthError, not RuntimeError: the tool handler recognises auth failures
+        # by type, so the caller is told to re-issue a ticket rather than shown a server error.
+        with pytest.raises(PassthroughAuthError, match="expired"):
+            await provider.resolve()
+
+    @pytest.mark.asyncio
+    async def test_local_token_cache_lapses_before_the_token_and_re_redeems(self, monkeypatch):
+        # The staleness guarantee, end to end. The cache TTL is derived from the token's own
+        # exp minus the skew, so the entry always dies BEFORE the token it holds. Once it
+        # lapses the next call re-redeems and gets a *freshly minted* JWT — the ticket is
+        # multi-use, so this needs no new ticket from the front-end. This is what keeps
+        # mode=local immune to the ~1h staleness the issue is about.
+        monkeypatch.setattr(providers_mod, "exchange_refresh_artifact", AsyncMock())
+
+        first = _jwt_bearer(exp_offset=900).split(" ", 1)[1]   # 15-minute token
+        second = _jwt_bearer(exp_offset=900).split(" ", 1)[1]  # the re-minted one
+        assert first != second
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(side_effect=[
+            {"mode": "local", "refreshArtifact": first},
+            {"mode": "local", "refreshArtifact": second},
+        ])
+
+        # Drive the cache's clock, not the wall clock the JWT exp is read against.
+        now = [0.0]
+        fake_time = MagicMock()
+        fake_time.monotonic = lambda: now[0]
+        monkeypatch.setattr(cache_mod, "time", fake_time)
+
+        settings = _make_settings()          # skew=60, default cache ttl=3600
+        provider = TicketTokenProvider("opct_ttl", client, settings, TokenCache())
+
+        assert await provider.resolve() == f"Bearer {first}"
+        client.redeem_ticket.assert_awaited_once()
+
+        # Comfortably inside the ~840s TTL (900 exp - 60 skew): still served from cache.
+        now[0] = 800
+        assert await provider.resolve() == f"Bearer {first}"
+        client.redeem_ticket.assert_awaited_once()
+
+        # Past the TTL but still inside the token's own 900s life — the entry lapses first,
+        # by the skew. 900 is also far short of the 3600 default, which proves the TTL came
+        # from the token's exp rather than AUTH_TOKEN_CACHE_TTL.
+        now[0] = 900
+        bearer = await provider.resolve()
+        assert bearer == f"Bearer {second}"
+        assert isinstance(bearer, LocalModeBearer)   # re-mint stays tagged
+        assert client.redeem_ticket.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_unknown_mode_still_exchanges(self, monkeypatch):
+        # Guard against the trap that motivated the explicit local branch: any mode the
+        # server does not recognise must keep falling through to the IDP exchange.
+        exch = AsyncMock(return_value=("exchanged", 3600))
+        monkeypatch.setattr(providers_mod, "exchange_refresh_artifact", exch)
+        client = MagicMock()
+        client.redeem_ticket = AsyncMock(
+            return_value={"mode": "isv", "refreshArtifact": "artifact"}
+        )
+        provider = TicketTokenProvider("opct_isv", client, _make_settings(), TokenCache())
+
+        bearer = await provider.resolve()
+        assert bearer == "Bearer exchanged"
+        assert not isinstance(bearer, LocalModeBearer)
+        exch.assert_awaited_once()
 
 
 # ── IDP URL resolution + grant-style derivation ───────────────────────────────
@@ -424,6 +699,41 @@ class TestRedeemTicket:
         monkeypatch.setattr(client, "_request_with_auth_retry", fake_request)
         with pytest.raises(RuntimeError, match="refreshArtifact"):
             await client.redeem_ticket("opct_xyz")
+
+    @pytest.mark.asyncio
+    async def test_redeem_sends_given_server_credential(self, monkeypatch):
+        from src.app.core.openpages_client import OpenPagesClient
+
+        client = OpenPagesClient("https://op.example.com", "basic", "u", "p")
+
+        captured = {}
+
+        async def fake_request(method, url, auth_override=None, **kwargs):
+            captured["auth_override"] = auth_override
+            return _FakeResp({"mode": "iam", "refreshArtifact": "ra"})
+
+        monkeypatch.setattr(client, "_request_with_auth_retry", fake_request)
+
+        await client.redeem_ticket("opct_xyz", auth_override="Bearer cpd-service")
+        assert captured["auth_override"] == "Bearer cpd-service"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,is_unauthorized", [(401, True), (403, False), (404, False)])
+    async def test_redeem_marks_only_401_as_unauthorized(self, monkeypatch, status, is_unauthorized):
+        from src.app.core.openpages_client import OpenPagesClient
+
+        client = OpenPagesClient("https://op.example.com", "basic", "u", "p")
+        request = httpx.Request("POST", "https://op.example.com/opgrc/api/v2/token/redeemTicket")
+
+        async def fake_request(method, url, auth_override=None, **kwargs):
+            response = httpx.Response(status, request=request, text="nope")
+            raise httpx.HTTPStatusError("failed", request=request, response=response)
+
+        monkeypatch.setattr(client, "_request_with_auth_retry", fake_request)
+
+        with pytest.raises(RuntimeError, match=str(status)) as exc:
+            await client.redeem_ticket("opct_xyz")
+        assert isinstance(exc.value, RedeemUnauthorizedError) is is_unauthorized
 
 
 # ── op_auth_ticket masking (B2) ───────────────────────────────────────────────

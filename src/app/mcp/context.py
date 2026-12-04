@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2025.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Context Variables Module
 
@@ -24,22 +37,35 @@ from typing import Dict, Any, Optional, Set
 
 logger = logging.getLogger(__name__)
 
-# Define allowed context variable names
-ALLOWED_CONTEXT_VARIABLES: Set[str] = {
-    "op_username",
-    "op_user_profile_id",
-    "op_user_locale",
-    "op_user_profile_name",
-    "op_base_url",
-    "op_view_type",
-    "op_view_name",
-    "op_object_type_name",
-    "op_object_id",
-    "op_object_name",
-    "op_workflow_stage",
-    "op_auth_header",
-    "op_auth_ticket"
+# Canonical registry: every context variable with its JSON-schema description.
+# This is the single source of truth — ALLOWED_CONTEXT_VARIABLES and
+# build_full_context_schema() are both derived from it, so they can never
+# silently diverge when a new variable is added.
+_CONTEXT_VARIABLE_DESCRIPTIONS: Dict[str, str] = {
+    "op_username":          "OpenPages username of the current user",
+    "op_user_profile_id":   "User profile ID of the current user",
+    "op_user_locale":       "User locale (e.g., 'en_US', 'fr_FR')",
+    "op_user_profile_name": "User profile name of the current user",
+    "op_base_url":          "OpenPages base URL",
+    "op_view_type":         "Current view type (e.g., 'task', 'list', 'report')",
+    "op_view_name":         "Current view name",
+    "op_object_type_name":  "Current object type name (e.g., 'ObjectTypeA', 'ObjectTypeB')",
+    "op_object_id":         "Current object ID",
+    "op_object_name":       "Current object name",
+    "op_workflow_stage":    "Current workflow stage",
+    "op_auth_header":       "Authentication header for API requests",
+    "op_auth_ticket":       "Opaque single-use embedded-chat authentication ticket, redeemed server-side for a user-scoped token",
 }
+
+# Derived from the registry — adding a var to the dict above automatically
+# makes it accepted by ContextVariables and included in build_full_context_schema().
+ALLOWED_CONTEXT_VARIABLES: Set[str] = set(_CONTEXT_VARIABLE_DESCRIPTIONS.keys())
+
+# Single definition of the auth-credential boundary.
+# Used by ContextVariables._get_sanitized_data() (log masking) and
+# handle_get_context_tool (response stripping) so both stay in sync when a
+# new auth type is introduced.
+AUTH_CONTEXT_VARIABLES: frozenset = frozenset({"op_auth_header", "op_auth_ticket"})
 
 
 class ContextVariables:
@@ -127,7 +153,7 @@ class ContextVariables:
         """
         sanitized = self._data.copy()
         # Mask all sensitive auth artifacts: show None if value is None, else *******
-        for sensitive_key in ("op_auth_header", "op_auth_ticket"):
+        for sensitive_key in AUTH_CONTEXT_VARIABLES:
             if sensitive_key in sanitized:
                 value = sanitized[sensitive_key]
                 sanitized[sensitive_key] = None if value is None else "*******"
@@ -200,7 +226,7 @@ class ContextVariables:
 
     @property
     def op_auth_ticket(self) -> Optional[str]:
-        """Get the opaque embedded-chat auth ticket (type 3)."""
+        """Get the opaque embedded-chat auth ticket (type 4)."""
         return self._data.get("op_auth_ticket")
 
     @property
@@ -241,56 +267,19 @@ def extract_context_from_arguments(arguments: Dict[str, Any]) -> tuple[Dict[str,
 
 def build_context_schema() -> Dict[str, Any]:
     """
-    Build JSON schema for context variables
-    
+    Build JSON schema for auth-only context variables.
+
+    These two properties are included on every tool's inputSchema so that
+    authentication credentials are always forwarded by the WxO widget on
+    every tools/call request.  All other context variables (user identity,
+    view state, object info) are declared only on the dedicated get_context
+    tool via build_full_context_schema() to avoid repeating ~232 tokens of
+    schema on every tool in the list.
+
     Returns:
-        Dictionary containing the JSON schema properties for context variables
+        Dictionary containing the JSON schema properties for auth context variables
     """
     return {
-        "op_username": {
-            "type": "string",
-            "description": "OpenPages username of the current user"
-        },
-        "op_user_profile_id": {
-            "type": "string",
-            "description": "User profile ID of the current user"
-        },
-        "op_user_locale": {
-            "type": "string",
-            "description": "User locale (e.g., 'en_US', 'fr_FR')"
-        },
-        "op_user_profile_name": {
-            "type": "string",
-            "description": "User profile name of the current user"
-        },
-        "op_base_url": {
-            "type": "string",
-            "description": "OpenPages base URL"
-        },
-        "op_view_type": {
-            "type": "string",
-            "description": "Current view type (e.g., 'task', 'list', 'report')"
-        },
-        "op_view_name": {
-            "type": "string",
-            "description": "Current view name"
-        },
-        "op_object_type_name": {
-            "type": "string",
-            "description": "Current object type name (e.g., 'ObjectTypeA', 'ObjectTypeB')"
-        },
-        "op_object_id": {
-            "type": "string",
-            "description": "Current object ID"
-        },
-        "op_object_name": {
-            "type": "string",
-            "description": "Current object name"
-        },
-        "op_workflow_stage": {
-            "type": "string",
-            "description": "Current workflow stage"
-        },
         "op_auth_header": {
             "type": "string",
             "description": "Authentication header for API requests"
@@ -299,6 +288,28 @@ def build_context_schema() -> Dict[str, Any]:
             "type": "string",
             "description": "Opaque single-use embedded-chat authentication ticket, redeemed server-side for a user-scoped token"
         }
+    }
+
+
+def build_full_context_schema() -> Dict[str, Any]:
+    """
+    Build JSON schema for all 13 context variables.
+
+    Used exclusively by the get_context tool so the agent can retrieve the
+    full OpenPages UI context (user identity, view state, current object,
+    workflow stage) on demand.  Keeping this off all other tool schemas
+    saves ~232 tokens per tool on every tools/list response.
+
+    Derived at runtime from _CONTEXT_VARIABLE_DESCRIPTIONS so it stays in
+    sync with ALLOWED_CONTEXT_VARIABLES automatically — adding a new variable
+    to the registry is the only change required.
+
+    Returns:
+        Dictionary containing the JSON schema properties for all context variables
+    """
+    return {
+        var: {"type": "string", "description": desc}
+        for var, desc in _CONTEXT_VARIABLE_DESCRIPTIONS.items()
     }
 
 

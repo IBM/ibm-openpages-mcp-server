@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Test Context Variables Implementation
 
@@ -11,6 +24,7 @@ from src.app.mcp.context import (
     ContextVariables,
     extract_context_from_arguments,
     build_context_schema,
+    build_full_context_schema,
     ALLOWED_CONTEXT_VARIABLES
 )
 
@@ -158,35 +172,59 @@ class TestExtractContextFromArguments:
 
 
 class TestBuildContextSchema:
-    """Test the build_context_schema function"""
-    
+    """Test the build_context_schema function — auth-only (2 vars)"""
+
     def test_schema_structure(self):
-        """Test that schema has correct structure"""
+        """Test that schema contains only the two auth variables"""
         schema = build_context_schema()
-        
+
+        assert isinstance(schema, dict)
+        assert len(schema) == 2
+        assert "op_auth_header" in schema
+        assert "op_auth_ticket" in schema
+
+    def test_schema_descriptions(self):
+        """Test that auth schema entries have meaningful descriptions"""
+        schema = build_context_schema()
+
+        for var, props in schema.items():
+            assert "type" in props
+            assert props["type"] == "string"
+            assert "description" in props
+            assert len(props["description"]) > 10
+            assert "auth" in props["description"].lower()
+
+
+class TestBuildFullContextSchema:
+    """Test the build_full_context_schema function — all 13 vars"""
+
+    def test_schema_has_all_vars(self):
+        """Test that full schema contains all 13 allowed context variables"""
+        schema = build_full_context_schema()
+
         assert isinstance(schema, dict)
         assert len(schema) == len(ALLOWED_CONTEXT_VARIABLES)
-        
-        # Check all allowed variables are in schema
         for var in ALLOWED_CONTEXT_VARIABLES:
             assert var in schema
             assert "type" in schema[var]
             assert "description" in schema[var]
             assert schema[var]["type"] == "string"
-    
+
     def test_schema_descriptions(self):
-        """Test that all schema entries have meaningful descriptions"""
-        schema = build_context_schema()
-        
+        """Test that all full schema entries have meaningful descriptions"""
+        schema = build_full_context_schema()
+
         for var, props in schema.items():
-            assert len(props["description"]) > 10  # Meaningful description
-            assert var.replace("_", " ") in props["description"].lower() or \
-                   "user" in props["description"].lower() or \
-                   "object" in props["description"].lower() or \
-                   "view" in props["description"].lower() or \
-                   "url" in props["description"].lower() or \
-                   "workflow" in props["description"].lower() or \
-                   "auth" in props["description"].lower()
+            assert len(props["description"]) > 10
+            assert (
+                var.replace("_", " ") in props["description"].lower()
+                or "user" in props["description"].lower()
+                or "object" in props["description"].lower()
+                or "view" in props["description"].lower()
+                or "url" in props["description"].lower()
+                or "workflow" in props["description"].lower()
+                or "auth" in props["description"].lower()
+            )
 
 
 class TestAllowedContextVariables:
