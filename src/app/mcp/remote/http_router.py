@@ -334,27 +334,24 @@ async def jsonrpc_endpoint(request: Request):
         
         # Session enforcement per MCP Streamable HTTP spec 2025-03-26:
         # - initialize creates a new session (no session header required)
-        # - all other requests must present a valid Mcp-Session-Id when sessions exist
+        # - all other requests must present a valid Mcp-Session-Id
         # - enforcement can be disabled via MCP_SESSION_ENFORCEMENT=false for tools
         #   that do not support session headers (e.g. MCP Inspector)
         # - old SSE-transport clients (e.g. MCP Inspector) POST to the endpoint URL
-        #   that includes ?connection_id=<uuid>; the connection_id proves the client
-        #   is legitimate, so session enforcement is bypassed for these requests
+        #   that includes ?connection_id=<uuid>; it stands in for the session header
+        #   once initialize has linked it to a session
         from src.app.config.settings import settings as _settings
         _conn_id_for_enforcement = request.query_params.get("connection_id")
         _is_sse_transport_client = bool(
-            _conn_id_for_enforcement and _conn_id_for_enforcement in _sse_connection_queues
+            _conn_id_for_enforcement
+            and _conn_id_for_enforcement in _sse_connection_queues
+            and _conn_id_for_enforcement in _session_to_connection.values()
         )
         if method != "initialize" and _settings.session_enforcement_effective() and not _is_sse_transport_client:
             session_id = request.headers.get("mcp-session-id")
             if session_id is None:
-                # If sessions have been established, enforce the header requirement
-                if _active_sessions:
-                    logger.warning(f"Request for '{method}' missing required Mcp-Session-Id header")
-                    raise HTTPException(status_code=400, detail="Mcp-Session-Id header required")
-                else:
-                    # No sessions established yet — allow through (pre-initialize state)
-                    logger.debug(f"Request for '{method}' has no Mcp-Session-Id header (no sessions established)")
+                logger.warning(f"Request for '{method}' missing required Mcp-Session-Id header")
+                raise HTTPException(status_code=400, detail="Mcp-Session-Id header required")
             elif session_id not in _active_sessions:
                 logger.warning(f"Unknown Mcp-Session-Id '{session_id}' for method '{method}'")
                 raise HTTPException(status_code=404, detail="Session not found")
