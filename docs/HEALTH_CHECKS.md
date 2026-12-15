@@ -349,7 +349,7 @@ fi
 - Non-critical component warnings
 
 **Solutions**:
-1. Trigger schema loading: `curl -X POST http://localhost:8000/mcp -d '{"jsonrpc":"2.0","method":"list_tools","id":"1"}'`
+1. Trigger schema loading: `curl -X POST http://localhost:8000/mcp -d '{"jsonrpc":"2.0","method":"list_tools","id":"1"}'` (in user-auth mode, send `initialize` with your credentials first and add the returned `Mcp-Session-Id` header)
 2. Check OpenPages configuration in environment variables
 3. Review detailed health check response for specific issues
 
