@@ -335,18 +335,25 @@ async def jsonrpc_endpoint(request: Request):
         # Session enforcement per MCP Streamable HTTP spec 2025-03-26:
         # - initialize creates a new session (no session header required)
         # - all other requests must present a valid Mcp-Session-Id
-        # - enforcement can be disabled via MCP_SESSION_ENFORCEMENT=false for tools
-        #   that do not support session headers (e.g. MCP Inspector)
+        # - MCP_SESSION_ENFORCEMENT=false turns this off only while the connect-time
+        #   check is off (server-credential mode or MCP_VERIFY_ACCESS_ON_CONNECT=false)
         # - old SSE-transport clients (e.g. MCP Inspector) POST to the endpoint URL
         #   that includes ?connection_id=<uuid>; it stands in for the session header
-        #   once initialize has linked it to a session
+        #   while the session initialize linked it to is active
         from src.app.config.settings import settings as _settings
         _conn_id_for_enforcement = request.query_params.get("connection_id")
-        _is_sse_transport_client = bool(
-            _conn_id_for_enforcement
-            and _conn_id_for_enforcement in _sse_connection_queues
-            and _conn_id_for_enforcement in _session_to_connection.values()
-        )
+        _linked_session_id = None
+        if _conn_id_for_enforcement and _conn_id_for_enforcement in _sse_connection_queues:
+            _linked_session_id = next(
+                (sid for sid, cid in _session_to_connection.items()
+                 if cid == _conn_id_for_enforcement and sid in _active_sessions),
+                None,
+            )
+        _is_sse_transport_client = _linked_session_id is not None
+        if _is_sse_transport_client:
+            # These clients may not send Mcp-Session-Id, so refresh the linked session here
+            created_at, _ = _active_sessions[_linked_session_id]
+            _active_sessions[_linked_session_id] = (created_at, time.time())
         if method != "initialize" and _settings.session_enforcement_effective() and not _is_sse_transport_client:
             session_id = request.headers.get("mcp-session-id")
             if session_id is None:
