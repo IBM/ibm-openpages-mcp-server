@@ -35,6 +35,7 @@ from src.app.observability.tracing import (
 )
 from src.app.observability import metrics as metrics_module
 from src.app.mcp.schema_builder import SchemaBuilder
+from src.app.core.query_syntax import escape_oql_value, validate_oql_identifier
 from urllib.parse import urlencode
 
 # Type annotation for better error handling
@@ -959,6 +960,10 @@ class OpenPagesClient:
                     f"Got {len(filter_fields)} fields and {len(filter_values)} values."
                 )
         
+        # Validate identifiers before entering try-block so validation errors are raised as ValueError
+        safe_type = validate_oql_identifier(object_type)
+        safe_filter_fields = [validate_oql_identifier(f) for f in filter_fields] if filter_fields else []
+
         try:
             logger.info(
                 f"Getting count for {object_type}",
@@ -971,18 +976,19 @@ class OpenPagesClient:
             )
             
             # Build COUNT query
-            statement = f"SELECT COUNT(*) FROM [{object_type}]"
+            statement = f"SELECT COUNT(*) FROM [{safe_type}]"
             
             # Add filters if provided
-            if (filter_fields and filter_values) or (library_path):
+            if (safe_filter_fields and filter_values) or (library_path):
                 conditions = []
-                for field, value in zip(filter_fields, filter_values):
-                    # Escape single quotes in value to prevent SQL injection
-                    escaped_value = value.replace("'", "''")
+                for field, value in zip(safe_filter_fields, filter_values):
+                    # Escape value to prevent OQL injection
+                    escaped_value = escape_oql_value(value)
                     conditions.append(f"[{field}] = '{escaped_value}'")
                 
                 if library_path:
-                    conditions.append(f" [Location] LIKE '{library_path}%' ")
+                    safe_lib = escape_oql_value(library_path)
+                    conditions.append(f" [Location] LIKE '{safe_lib}%' ")
                 
                 statement += " WHERE " + " AND ".join(conditions)
             
@@ -1051,7 +1057,8 @@ class OpenPagesClient:
             List of dicts with 'id' and 'name' keys
             Example: [{"id": "2005", "name": "Library"}, {"id": "2007", "name": "RCM"}]
         """
-        query = f"SELECT [Resource ID], [Name] FROM [{business_entity_type}]"
+        safe_business_entity_type = validate_oql_identifier(business_entity_type)
+        query = f"SELECT [Resource ID], [Name] FROM [{safe_business_entity_type}]"
         # Note: tenant_id is part of the URL, not a queryable field in OpenPages
         # The connection is already scoped to the tenant via the base URL
         
@@ -2535,8 +2542,9 @@ class OpenPagesClient:
         Returns:
             True if at least one object with that name exists, False otherwise.
         """
-        escaped_name = name.replace("'", "''")
-        statement = f"SELECT [Name] FROM [{object_type}] WHERE [Name] = '{escaped_name}'"
+        safe_type = validate_oql_identifier(object_type)
+        escaped_name = escape_oql_value(name)
+        statement = f"SELECT [Name] FROM [{safe_type}] WHERE [Name] = '{escaped_name}'"
         logger.debug(
             "Checking existence of %s by name",
             object_type,

@@ -38,6 +38,7 @@ def validate_date_param(val: str, param_name: str) -> str:
 from mcp.types import TextContent  # type: ignore
 
 from src.app.core.openpages_client import OpenPagesClient
+from src.app.core.query_syntax import escape_oql_value, validate_oql_identifier
 from src.app.mcp.ai_audit import AI_AUDIT_ARGUMENTS, AiContext
 from src.app.mcp.schema_builder import is_title_required
 from src.app.tools.base_tool import BaseTool
@@ -267,7 +268,9 @@ class GenericObjectTools(BaseTool):
             else:
                 # Try to find by name
                 try:
-                    query = f"SELECT [Resource ID], [Name] FROM [{self.type_id}] WHERE [Name] = '{name}' LIMIT 2"
+                    safe_type = validate_oql_identifier(self.type_id)
+                    safe_name = escape_oql_value(name)
+                    query = f"SELECT [Resource ID], [Name] FROM [{safe_type}] WHERE [Name] = '{safe_name}' LIMIT 2"
                     result = await self.client.query(query, auth_override=auth_override)
                     existing_objects = result.get('rows', [])
 
@@ -307,7 +310,9 @@ class GenericObjectTools(BaseTool):
             else:
                 # No ID or path provided, check by name
                 try:
-                    query = f"SELECT [Resource ID], [Name] FROM [{self.type_id}] WHERE [Name] = '{name}' LIMIT 2"
+                    safe_type = validate_oql_identifier(self.type_id)
+                    safe_name = escape_oql_value(name)
+                    query = f"SELECT [Resource ID], [Name] FROM [{safe_type}] WHERE [Name] = '{safe_name}' LIMIT 2"
                     result = await self.client.query(query, auth_override=auth_override)
                     existing_objects = result.get('rows', [])
 
@@ -498,7 +503,9 @@ class GenericObjectTools(BaseTool):
                 if target_type:
                     logger.debug(f"Resolving name '{value}' for type {target_type}")
                     try:
-                        query = f"SELECT [Resource ID] FROM [{target_type}] WHERE [Name] = '{value}' LIMIT 2"
+                        safe_target_type = validate_oql_identifier(target_type)
+                        safe_value = escape_oql_value(value)
+                        query = f"SELECT [Resource ID] FROM [{safe_target_type}] WHERE [Name] = '{safe_value}' LIMIT 2"
                         result = await self.client.query(query, auth_override=auth_override)
                         rows = result.get('rows', [])
 
@@ -525,7 +532,9 @@ class GenericObjectTools(BaseTool):
                     logger.debug(f"Resolving by type '{obj_type}' and name '{obj_name}'")
 
                     try:
-                        query = f"SELECT [Resource ID] FROM [{obj_type}] WHERE [Name] = '{obj_name}' LIMIT 2"
+                        safe_obj_type = validate_oql_identifier(obj_type)
+                        safe_obj_name = escape_oql_value(obj_name)
+                        query = f"SELECT [Resource ID] FROM [{safe_obj_type}] WHERE [Name] = '{safe_obj_name}' LIMIT 2"
                         result = await self.client.query(query, auth_override=auth_override)
                         rows = result.get('rows', [])
 
@@ -589,7 +598,9 @@ class GenericObjectTools(BaseTool):
         if primaryParentType and primaryParentName:
             logger.info(f"Resolving parent by type '{primaryParentType}' and name '{primaryParentName}'")
             try:
-                query = f"SELECT [Resource ID] FROM [{primaryParentType}] WHERE [Name] = '{primaryParentName}' LIMIT 1"
+                safe_parent_type = validate_oql_identifier(primaryParentType)
+                safe_parent_name = escape_oql_value(primaryParentName)
+                query = f"SELECT [Resource ID] FROM [{safe_parent_type}] WHERE [Name] = '{safe_parent_name}' LIMIT 1"
                 result = await self.client.query(query, auth_override=auth_override)
                 
                 if result.get('rows') and len(result['rows']) > 0:
@@ -1251,37 +1262,46 @@ class GenericObjectTools(BaseTool):
                 selected_fields.append(openpages_field)
         
         # Build query with selected fields
+        # Validate all selected fields and the object type before interpolating them
+        validated_selected_fields = []
+        for sel_field in selected_fields:
+            safe_sel_field = validate_oql_identifier(sel_field.strip('[]'))
+            validated_selected_fields.append(f"[{safe_sel_field}]")
+        safe_type = validate_oql_identifier(self.type_id)
         query = f"""
-        SELECT {', '.join(selected_fields)}
-        FROM [{self.type_id}]
+        SELECT {', '.join(validated_selected_fields)}
+        FROM [{safe_type}]
         WHERE [Resource ID] IS NOT NULL
         """
         
         # Add system field filters
         if name_filter:
             # Support wildcards
-            name_escaped = name_filter.replace('*', '%').replace("'", "''")
-            if '%' in name_escaped:
+            name_pattern = name_filter.replace('*', '%')
+            name_escaped = escape_oql_value(name_pattern)
+            if '%' in name_pattern:
                 query += f" AND [Name] LIKE '{name_escaped}'"
             else:
                 query += f" AND [Name] LIKE '%{name_escaped}%'"
         
         if title_filter:
-            title_escaped = title_filter.replace('*', '%').replace("'", "''")
-            if '%' in title_escaped:
+            title_pattern = title_filter.replace('*', '%')
+            title_escaped = escape_oql_value(title_pattern)
+            if '%' in title_pattern:
                 query += f" AND [Title] LIKE '{title_escaped}'"
             else:
                 query += f" AND [Title] LIKE '%{title_escaped}%'"
         
         if description_filter:
-            desc_escaped = description_filter.replace('*', '%').replace("'", "''")
-            if '%' in desc_escaped:
+            desc_pattern = description_filter.replace('*', '%')
+            desc_escaped = escape_oql_value(desc_pattern)
+            if '%' in desc_pattern:
                 query += f" AND [Description] LIKE '{desc_escaped}'"
             else:
                 query += f" AND [Description] LIKE '%{desc_escaped}%'"
         
         if created_by_filter:
-            created_by_escaped = created_by_filter.replace("'", "''")
+            created_by_escaped = escape_oql_value(created_by_filter)
             query += f" AND [Created By] = '{created_by_escaped}'"
         
         if creation_date_from:
@@ -1293,7 +1313,7 @@ class GenericObjectTools(BaseTool):
             query += f" AND [Creation Date] <= '{validated}'"
         
         if last_modified_by_filter:
-            last_modified_by_escaped = last_modified_by_filter.replace("'", "''")
+            last_modified_by_escaped = escape_oql_value(last_modified_by_filter)
             query += f" AND [Last Modified By] = '{last_modified_by_escaped}'"
         
         if last_modification_date_from:
@@ -1305,8 +1325,9 @@ class GenericObjectTools(BaseTool):
             query += f" AND [Last Modification Date] <= '{validated}'"
         
         if location_filter:
-            location_escaped = location_filter.replace('*', '%').replace("'", "''")
-            if '%' in location_escaped:
+            loc_pattern = location_filter.replace('*', '%')
+            location_escaped = escape_oql_value(loc_pattern)
+            if '%' in loc_pattern:
                 query += f" AND [Location] LIKE '{location_escaped}'"
             else:
                 query += f" AND [Location] = '{location_escaped}'"
@@ -1315,7 +1336,8 @@ class GenericObjectTools(BaseTool):
         if owner_filter:
             current_user = await self.client.get_current_user(auth_override=auth_override)
             if current_user:
-                query += f" AND [Owner] = '{current_user}'"
+                safe_user = escape_oql_value(current_user)
+                query += f" AND [Owner] = '{safe_user}'"
         
         # Process dynamic filters
         if dynamic_filters and isinstance(dynamic_filters, dict):
@@ -1363,23 +1385,25 @@ class GenericObjectTools(BaseTool):
                     resolved_field = filter_field
                     logger.warning(f"Could not resolve field '{filter_field}' in field mapping, using as-is")
                 
+                safe_field = validate_oql_identifier(resolved_field)
+                
                 # Determine the filter operator based on value type
                 if isinstance(filter_value, str):
                     # Check if it's a partial match request (contains wildcards or is a search term)
                     if '%' in filter_value or '*' in filter_value:
                         # Use LIKE for pattern matching
-                        filter_value_escaped = filter_value.replace('*', '%').replace("'", "''")
-                        query += f" AND [{resolved_field}] LIKE '{filter_value_escaped}'"
+                        filter_value_escaped = escape_oql_value(filter_value.replace('*', '%'))
+                        query += f" AND [{safe_field}] LIKE '{filter_value_escaped}'"
                     else:
                         # Exact match for strings
-                        filter_value_escaped = filter_value.replace("'", "''")
-                        query += f" AND [{resolved_field}] = '{filter_value_escaped}'"
+                        filter_value_escaped = escape_oql_value(filter_value)
+                        query += f" AND [{safe_field}] = '{filter_value_escaped}'"
                 elif isinstance(filter_value, bool):
                     # Boolean values
-                    query += f" AND [{resolved_field}] = {str(filter_value).upper()}"
+                    query += f" AND [{safe_field}] = {str(filter_value).upper()}"
                 elif isinstance(filter_value, (int, float)):
                     # Numeric values
-                    query += f" AND [{resolved_field}] = {filter_value}"
+                    query += f" AND [{safe_field}] = {filter_value}"
                 elif isinstance(filter_value, list):
                     # IN clause for multiple values
                     if filter_value:
@@ -1387,15 +1411,19 @@ class GenericObjectTools(BaseTool):
                         escaped_values = []
                         for v in filter_value:
                             if isinstance(v, str):
-                                escaped_values.append(f"'{str(v).replace(chr(39), chr(39)+chr(39))}'")
-                            else:
+                                escaped_values.append(f"'{escape_oql_value(v)}'")
+                            elif isinstance(v, bool):
+                                escaped_values.append(str(v).upper())
+                            elif isinstance(v, (int, float)):
                                 escaped_values.append(str(v))
+                            else:
+                                escaped_values.append(f"'{escape_oql_value(v)}'")
                         values_str = ', '.join(escaped_values)
-                        query += f" AND [{resolved_field}] IN ({values_str})"
+                        query += f" AND [{safe_field}] IN ({values_str})"
                 else:
                     # Default to string comparison
-                    filter_value_escaped = str(filter_value).replace("'", "''")
-                    query += f" AND [{resolved_field}] = '{filter_value_escaped}'"
+                    filter_value_escaped = escape_oql_value(filter_value)
+                    query += f" AND [{safe_field}] = '{filter_value_escaped}'"
                 
                 logger.info(f"Added dynamic filter: {filter_field} -> [{resolved_field}] = {filter_value}")
             
@@ -1586,7 +1614,9 @@ class GenericObjectTools(BaseTool):
         elif name:
             # Query by name
             try:
-                query = f"SELECT [Resource ID] FROM [{self.type_id}] WHERE [Name] = '{name}' LIMIT 2"
+                safe_type = validate_oql_identifier(self.type_id)
+                safe_name = escape_oql_value(name)
+                query = f"SELECT [Resource ID] FROM [{safe_type}] WHERE [Name] = '{safe_name}' LIMIT 2"
                 result = await self.client.query(query, auth_override=auth_override)
                 rows = result.get('rows', [])
 
@@ -1777,7 +1807,9 @@ class GenericObjectTools(BaseTool):
         elif name:
             # Query by name
             try:
-                query = f"SELECT [Resource ID] FROM [{self.type_id}] WHERE [Name] = '{name}' LIMIT 2"
+                safe_type = validate_oql_identifier(self.type_id)
+                safe_name = escape_oql_value(name)
+                query = f"SELECT [Resource ID] FROM [{safe_type}] WHERE [Name] = '{safe_name}' LIMIT 2"
                 result = await self.client.query(query, auth_override=auth_override)
                 rows = result.get('rows', [])
 

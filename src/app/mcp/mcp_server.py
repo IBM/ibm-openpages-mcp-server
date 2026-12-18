@@ -223,9 +223,9 @@ class MCPServer:
 - [ObjectTypeF] - Sixth object type
 - Any custom object types defined in your OpenPages instance"""
         
-        escape_style = getattr(self.settings, "OPENPAGES_QUERY_ESCAPE_STYLE", "backslash")
+        escape_style = getattr(self.settings, "OPENPAGES_QUERY_ESCAPE_STYLE", "doubled")
         if not isinstance(escape_style, str):
-            escape_style = "backslash"
+            escape_style = "doubled"
         string_escaping = query_string_escaping_rule(escape_style)
         
         return f"""Execute queries against OpenPages using the OpenPages query language.
