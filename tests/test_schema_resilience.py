@@ -17,7 +17,11 @@ async def test_server_initializes_with_schemas_not_loaded():
     and that tool calls work even before schemas are loaded
     """
     # Create a mock settings object
-    mock_settings = Mock(spec=Settings)
+    mock_settings = Mock()
+    mock_settings.INCLUDE_ALL_OBJECT_TYPES = False
+    mock_settings.SKILLS_ENABLED = False
+    mock_settings.TOOL_EXPOSURE_MODE = "ontology_based"
+    mock_settings.OUTPUT_FORMAT = "json"
     mock_settings.OPENPAGES_BASE_URL = "https://test.openpages.com"
     mock_settings.OPENPAGES_AUTHENTICATION_TYPE = "basic"
     mock_settings.OPENPAGES_USERNAME = "test_user"
@@ -67,7 +71,11 @@ async def test_tool_call_skips_schema_load_when_already_loaded():
     Test that tool calls don't reload schemas if already loaded
     """
     # Create a mock settings object
-    mock_settings = Mock(spec=Settings)
+    mock_settings = Mock()
+    mock_settings.INCLUDE_ALL_OBJECT_TYPES = False
+    mock_settings.SKILLS_ENABLED = False
+    mock_settings.TOOL_EXPOSURE_MODE = "ontology_based"
+    mock_settings.OUTPUT_FORMAT = "json"
     mock_settings.OPENPAGES_BASE_URL = "https://test.openpages.com"
     mock_settings.OPENPAGES_AUTHENTICATION_TYPE = "basic"
     mock_settings.OPENPAGES_USERNAME = "test_user"
@@ -126,7 +134,11 @@ async def test_schema_load_can_be_triggered_explicitly():
     Test that load_dynamic_schemas can be called explicitly and updates state
     """
     # Create a mock settings object
-    mock_settings = Mock(spec=Settings)
+    mock_settings = Mock()
+    mock_settings.INCLUDE_ALL_OBJECT_TYPES = False
+    mock_settings.SKILLS_ENABLED = False
+    mock_settings.TOOL_EXPOSURE_MODE = "ontology_based"
+    mock_settings.OUTPUT_FORMAT = "json"
     mock_settings.OPENPAGES_BASE_URL = "https://test.openpages.com"
     mock_settings.OPENPAGES_AUTHENTICATION_TYPE = "basic"
     mock_settings.OPENPAGES_USERNAME = "test_user"

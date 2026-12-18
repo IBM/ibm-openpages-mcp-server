@@ -5,27 +5,36 @@ import sys
 import os
 from pathlib import Path
 
-# Add src to path
-sys.path.insert(0, str(Path(__file__).parent / "src"))
+# Add project root to path
+sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.mcp.resource_handlers import ResourceHandlers
-from app.mcp.schema_builder import SchemaBuilder
-from app.core.openpages_client import OpenPagesClient
-from app.config.settings import settings
+from src.app.mcp.resource_handlers import ResourceHandlers
+from src.app.mcp.schema_builder import SchemaBuilder
+from src.app.core.openpages_client import OpenPagesClient
+from src.app.config.settings import settings
 
 
 async def test_compact_mode():
     """Test compact vs full schema mode."""
     
-    # Initialize OpenPages client
-    base_url = os.getenv("OPENPAGES_BASE_URL", "https://openpages.example.com")
-    username = os.getenv("OPENPAGES_USERNAME", "test_user")
-    password = os.getenv("OPENPAGES_PASSWORD", "test_pass")
-    
-    client = OpenPagesClient(base_url, username, password)
-    
-    # Initialize schema builder and resource handlers
-    schema_builder = SchemaBuilder(client)
+    from unittest.mock import AsyncMock
+    mock_client = AsyncMock()
+    mock_type_def = {
+        "type_id": "SOXIssue",
+        "label": "Issue",
+        "localizedLabel": "Issue",
+        "description": "SOX Issue schema",
+        "field_definitions": [
+            {"name": "Resource ID", "data_type": "ID_TYPE", "required": True, "read_only": True},
+            {"name": "Name", "data_type": "STRING_TYPE", "required": True, "read_only": False},
+            {"name": "Description", "data_type": "STRING_TYPE", "required": False, "read_only": False},
+            {"name": "OPSS-Iss:Status", "data_type": "ENUM_TYPE", "required": False, "read_only": False, "enum_values": [{"name": "Open"}, {"name": "Closed"}]},
+            {"name": "OPSS-Iss:Priority", "data_type": "ENUM_TYPE", "required": False, "read_only": False, "enum_values": [{"name": "High"}, {"name": "Low"}]},
+        ],
+        "associations": []
+    }
+    schema_builder = SchemaBuilder(mock_client)
+    schema_builder.get_type_definition = AsyncMock(return_value=mock_type_def)
     handlers = ResourceHandlers(schema_builder, settings)
     
     # Test with SOXIssue (Issue type)
@@ -89,9 +98,9 @@ async def test_compact_mode():
     print("COMPARISON")
     print("=" * 80)
     
-    size_reduction = ((full_size - compact_size) / full_size) * 100
-    line_reduction = ((full_lines - compact_lines) / full_lines) * 100
-    field_reduction = ((full_field_count - compact_field_count) / full_field_count) * 100
+    size_reduction = ((full_size - compact_size) / full_size) * 100 if full_size > 0 else 0
+    line_reduction = ((full_lines - compact_lines) / full_lines) * 100 if full_lines > 0 else 0
+    field_reduction = ((full_field_count - compact_field_count) / full_field_count) * 100 if full_field_count > 0 else 0
     
     print(f"\n📊 Size Reduction:  {size_reduction:.1f}% ({full_size:,} → {compact_size:,} bytes)")
     print(f"📊 Line Reduction:  {line_reduction:.1f}% ({full_lines:,} → {compact_lines:,} lines)")

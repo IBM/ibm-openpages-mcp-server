@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Integration tests for deployed GRC MCP Server - Ontology Tools
 
@@ -52,6 +65,7 @@ class IntegrationTestConfig:
     timeout: int = LONG_TIMEOUT
     cleanup_test_objects: bool = True
     rate_limit_delay: float = RETRY_DELAY
+    ssl_verify: bool = True  # Set to False for servers with self-signed certificates
     
     def __post_init__(self):
         """Initialize default object type aliases if not provided"""
@@ -106,6 +120,9 @@ class IntegrationTestConfig:
             "control": "soxcontrol"
         })
         
+        # ssl_verify: False disables certificate verification (needed for self-signed certs)
+        ssl_verify = os.getenv("MCP_SSL_VERIFY", str(file_config.get("ssl_verify", True))).lower() != "false"
+
         return cls(
             mcp_server_url=mcp_server_url.rstrip("/"),
             api_key=api_key,
@@ -121,7 +138,8 @@ class IntegrationTestConfig:
             ).lower() == "true",
             rate_limit_delay=float(os.getenv(
                 "RATE_LIMIT_DELAY", file_config.get("rate_limit_delay", RETRY_DELAY)
-            ))
+            )),
+            ssl_verify=ssl_verify,
         )
 
 
@@ -133,7 +151,8 @@ class MCPClient:
         base_url: str,
         timeout: int = LONG_TIMEOUT,
         api_key: Optional[str] = None,
-        api_key_header_name: str = "X-Api-Key"
+        api_key_header_name: str = "X-Api-Key",
+        ssl_verify: bool = True,
     ):
         if not base_url:
             raise ValueError("base_url cannot be None or empty")
@@ -142,7 +161,7 @@ class MCPClient:
         self.api_key = api_key
         self.api_key_header_name = api_key_header_name
         self.session_id: Optional[str] = None  # MCP session ID from initialize
-        self.client = httpx.AsyncClient(timeout=timeout)
+        self.client = httpx.AsyncClient(timeout=timeout, verify=ssl_verify)
     
     @staticmethod
     def _sanitize_for_logging(data: Any) -> Any:
@@ -369,7 +388,8 @@ async def mcp_client(config: IntegrationTestConfig):
         config.mcp_server_url,
         config.timeout,
         api_key=config.api_key,
-        api_key_header_name=config.api_key_header_name
+        api_key_header_name=config.api_key_header_name,
+        ssl_verify=config.ssl_verify,
     )
     
     print(f"\n=== Creating MCP Client ===")
@@ -410,7 +430,7 @@ class TestHealthEndpoint:
     @pytest.mark.asyncio
     async def test_health_endpoint(self, config: IntegrationTestConfig):
         """Test that health endpoint is accessible and returns OK status"""
-        async with httpx.AsyncClient(timeout=config.timeout) as client:
+        async with httpx.AsyncClient(timeout=config.timeout, verify=config.ssl_verify) as client:
             # Health endpoint may not require authentication in some deployments
             headers = {}
             if config.api_key:

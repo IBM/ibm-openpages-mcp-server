@@ -1,6 +1,8 @@
 # Security patches for CVEs
 setuptools>=70.0.0  # CVE-2024-6345: RCE vulnerability in package_index module
 protobuf>=6.33.5,!=6.30.0rc1  # CVE-2026-0994: DoS vulnerability in json_format.ParseDict()
+anyio>=4.14.2  # CVE-2026-63374 (CVSS 9.1) and CVE-2026-64847 (CVSS 5.5)
+idna>=3.15  # CVE-2026-45409 (CVSS 5.3)
 
 # Core dependencies
 fastapi>=0.104.0
@@ -13,13 +15,18 @@ pydantic-settings>=2.1.0
 mcp>=1.9.4
 
 # Environment variables
-python-dotenv>=1.0.0
+python-dotenv>=1.2.2  # CVE-2026-28684 (CVSS 6.6)
 
 # Date parsing
 python-dateutil>=2.8.2
 
-# JWT token handling
-PyJWT>=2.8.0
+# JWT token handling — [crypto] extra required for RS256 signature verification
+PyJWT[crypto]>=2.8.0
+
+# Encryption at rest for on-prem configuration secrets (src/app/config/crypto.py,
+# manage_secrets.py) and CPD JWT verification. Imported at settings import time, so it is
+# a hard dependency rather than an optional extra.
+cryptography>=42.0.0
 
 # RabbitMQ client for schema synchronization (async with built-in resilience)
 aio-pika>=9.3.0

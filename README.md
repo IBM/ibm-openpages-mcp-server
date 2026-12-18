@@ -40,7 +40,7 @@ A Model Context Protocol (MCP) server that enables AI agents to interact with IB
 
 - **🔌 Dual Mode Operation**: Remote (HTTP) and Local (stdio) transport
 - **🔐 Multiple Authentication Methods**: Basic, IBM Cloud IAM, MCSP, and CP4D
-- **👤 Per-User Request Auth**: Ordered resolver over HTTP bearer, `op_auth_header`, and embedded-chat `op_auth_ticket` for true multi-tenant access
+- **👤 Per-User Request Auth**: Ordered resolver over embedded-chat `op_auth_ticket`, HTTP bearer, and `op_auth_header` for true multi-tenant access
 - **🛠️ Flexible Tool Exposure**: Choose between ontology-based (generic) or type-based (specific) tools
 - **🎯 Dynamic Object Management**: Configurable tools for any OpenPages object type
 - **📊 Advanced Query Tool**: SQL-like query execution with full OpenPages syntax support
@@ -349,7 +349,7 @@ SUPPORTED_APIKEY_AUTH_HEADER_NAMES=X-Api-Key   # Header(s) carrying the connecti
 
 # Server Settings
 SERVER_MODE=remote  # or local
-HOST=0.0.0.0
+HOST=127.0.0.1
 PORT=8000
 DEBUG=False
 SSL_VERIFY=True
@@ -391,9 +391,9 @@ The server supports multiple authentication methods for connecting to OpenPages.
 
 When `OPENPAGES_AUTH_MODE=user`, each tool call is authenticated independently through an ordered, fail-fast resolver (highest-priority artifact present wins; if it fails, the request is rejected — never downgraded):
 
-1. HTTP `Authorization` bearer header
-2. `op_auth_header` context variable (passthrough JWT)
-3. `op_auth_ticket` context variable (opaque ticket redeemed + exchanged server-side)
+1. `op_auth_ticket` context variable (opaque ticket redeemed + exchanged server-side)
+2. HTTP `Authorization` bearer header
+3. `op_auth_header` context variable (passthrough JWT)
 4. API key in a configured header (`SUPPORTED_APIKEY_AUTH_HEADER_NAMES`)
 
 Server credentials are used only as a fallback when `OPENPAGES_AUTH_MODE=server` and no user artifact is present.
@@ -688,7 +688,7 @@ All tools support optional context variables for multi-user scenarios and per-re
   - Format: opaque string with an `opct_` prefix (the value is never logged)
   - Example: `{"object_type": "SOXIssue", "op_auth_ticket": "opct_..."}`
 
-Resolution precedence is `op_auth_header` then `op_auth_ticket` (see [Per-Request Authentication](#per-request-authentication)).
+Resolution precedence is `op_auth_ticket` then `op_auth_header` (see [Per-Request Authentication](#per-request-authentication)).
 
 #### User Context
 
@@ -726,6 +726,110 @@ Resolution precedence is `op_auth_header` then `op_auth_ticket` (see [Per-Reques
   }
 }
 ```
+
+## AI Auditing
+
+Records which AI made a change to an OpenPages object, and why, so the change is
+flagged in the Audit Activity tab instead of looking like an ordinary user edit.
+
+Always on, with nothing to configure. It needs an OpenPages build whose REST API
+accepts the `ai_context` body parameter; against an older build the parameter is
+ignored, so writes still succeed but no audit record is created.
+
+### What the agent has to send
+
+One argument: **`update_rationale`** — one or two plain sentences saying why the
+change is being made. It is marked `required` on every write tool schema, because
+an optional field is the first thing a model drops when it is being concise.
+
+It is the *audit* rationale, not the object's own `description` field. The two
+sit side by side in the same schema, so both descriptions say so explicitly: the
+rationale goes to the audit log and never appears on the object.
+
+```json
+{
+  "name": "call_tool",
+  "arguments": {
+    "object_type": "risk",
+    "name": "Risk-001",
+    "fields": {"OPSS-Risk:Risk Score": "High"},
+    "update_rationale": "Risk score raised to High because the latest control test failed."
+  }
+}
+```
+
+### Identifying the agent
+
+The `ai_source_name` and `ai_version` arguments identify the specific agent making
+the change. If your agent runs on a shared platform (such as watsonx Orchestrate),
+the platform's name appears in `clientInfo` and these arguments are how you record
+your agent's own identity. Set them in your agent's instructions so they are passed
+on every write call.
+
+Each field resolves in this order:
+
+| Field | Resolution order |
+|---|---|
+| `ai_source_type` | tool argument → `AGENT` (code default) |
+| `ai_source_name` | tool argument → MCP `clientInfo.name` |
+| `ai_version` | tool argument → MCP `clientInfo.version` |
+| `update_rationale` | tool argument |
+
+`clientInfo` identifies the MCP *client runtime*, not the agent. For a
+single-purpose agent that connects on its own behalf the two are the same thing, so
+the handshake alone is enough and no arguments are needed. For any platform-hosted
+agent they are not: `clientInfo.name` is `"watsonx-orchestrate"` or similar for
+every agent on that platform, so an audit record built from it names the platform
+and not the agent that made the change. Pass the arguments in that case.
+
+There is deliberately no deployment-level fallback beyond `clientInfo`. A client
+that sends neither `clientInfo` nor the arguments has a configuration bug, and
+stamping every write with a shared server-level identity would put a name in the
+audit trail that identifies nothing. The error names what to fix instead.
+
+```json
+{
+  "name": "call_tool",
+  "arguments": {
+    "object_type": "risk",
+    "name": "Risk-001",
+    "fields": {"OPSS-Risk:Risk Score": "High"},
+    "update_rationale": "Risk score raised to High because the latest control test failed.",
+    "ai_source_name": "risk-triage-agent",
+    "ai_version": "2.0.1"
+  }
+}
+```
+
+`ai_source_type` defaults to `AGENT`. Pass `MODEL` when the change came straight
+out of a model rather than from agent logic.
+
+### Which tools carry it
+
+| Tool | Behaviour |
+|---|---|
+| `upsert_object` / `openpages_upsert_{type}` | Accepts the arguments; stamps the create or update |
+| `delete_object` | Accepts the arguments; stamps the delete |
+| `associate_objects`, `dissociate_objects` | Not carried — OpenPages excludes association changes from AI auditing |
+
+### Things worth knowing
+
+- **All four values or none.** OpenPages writes the object first and inserts the
+  audit row second, in the same transaction, and rejects a blank field. A partial
+  context would roll back the caller's write, so the server validates first and
+  returns an error instead of attempting the write.
+- **No `update_rationale`, no audit row.** The write still succeeds without an
+  audit record. A warning is logged only if other AI audit arguments were sent.
+- **No change means no audit row.** An update where no field value actually
+  changed makes no REST call, so there is nothing to attribute. Logged at INFO.
+- **Long rationales are truncated**, not rejected, at 4096 characters — a verbose
+  model should not fail a legitimate business write.
+- **Rationale text is never logged above DEBUG**; it can quote customer risk data.
+
+### Viewing the audit trail
+
+Open the modified object in the OpenPages UI and inspect its **Audit Activity** tab to review AI provenance (`aiSourceType`, `aiSourceName`, `aiVersion`, `updateRationale`).
+
 
 ## MCP Resources
 

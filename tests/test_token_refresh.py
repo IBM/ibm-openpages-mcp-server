@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Tests for bearer token auto-refresh on 401 responses and auth service resolution.
 
@@ -22,6 +35,7 @@ import pytest
 import httpx
 from unittest.mock import AsyncMock, patch, MagicMock
 from src.app.core.openpages_client import OpenPagesClient
+from src.app.auth.providers import LocalModeBearer
 from src.app.auth.service import AuthService, PassthroughAuthError
 from src.app.auth.token_validator import TokenValidationError
 
@@ -373,6 +387,31 @@ class TestGetRequestHeadersSnapshot:
         assert bearer_client.headers["Authorization"] == "Bearer old-token"
 
 
+class TestLocalAuthModeMarker:
+    """A LocalModeBearer must add the X-OP-Token-Type marker; nothing else may."""
+
+    @pytest.mark.asyncio
+    async def test_local_mode_bearer_adds_marker(self, bearer_client):
+        headers = await bearer_client._get_request_headers(
+            auth_override=LocalModeBearer("Bearer op-signed-jwt")
+        )
+        assert headers["Authorization"] == "Bearer op-signed-jwt"
+        assert headers["X-OP-Token-Type"] == "wlp"
+        # never leaks onto the client's shared header dict
+        assert "X-OP-Token-Type" not in bearer_client.headers
+
+    @pytest.mark.asyncio
+    async def test_plain_bearer_has_no_marker(self, bearer_client):
+        headers = await bearer_client._get_request_headers(auth_override="Bearer user-token")
+        assert "X-OP-Token-Type" not in headers
+
+    @pytest.mark.asyncio
+    async def test_server_creds_have_no_marker(self, bearer_client):
+        """redeem_ticket runs with auth_override=None and must stay on the normal auth path."""
+        headers = await bearer_client._get_request_headers(auth_override=None)
+        assert "X-OP-Token-Type" not in headers
+
+
 # ---------------------------------------------------------------------------
 # AuthService.resolve_for_request — has_context_token_key behavior
 # ---------------------------------------------------------------------------
@@ -395,7 +434,10 @@ def _make_expired_bearer_token() -> str:
 
 @pytest.fixture
 def mock_settings():
-    return MagicMock()
+    s = MagicMock()
+    s.uses_server_credentials.return_value = False
+    s.OPENPAGES_AUTH_MODE = "user"
+    return s
 
 
 class TestAuthServiceResolve:
@@ -442,6 +484,7 @@ class TestAuthServiceResolve:
     @pytest.mark.asyncio
     async def test_key_absent_no_token_server_creds(self, mock_settings):
         """has_context_token_key=False + no token → server credentials (unchanged)."""
+        mock_settings.uses_server_credentials.return_value = True
         svc = AuthService(mock_settings)
         result = await svc.resolve_for_request(
             context_token=None, has_context_token_key=False

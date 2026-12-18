@@ -12,7 +12,7 @@ Verifies that the MCP server correctly implements the MCP protocol spec (2025-03
 import json
 import pytest
 import asyncio
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 
 # ---------------------------------------------------------------------------
@@ -335,11 +335,8 @@ class TestInitializeResponse:
         assert "ping" in result["capabilities"], (
             "initialize capabilities must declare 'ping' so clients know the server supports it"
         )
-        assert "logging" in result["capabilities"], (
-            "initialize capabilities must declare 'logging'"
-        )
-        assert result["capabilities"]["logging"].get("setLevel") is True, (
-            "logging capability must declare setLevel:true to signal logging/setLevel support"
+        assert "logging" not in result["capabilities"], (
+            "'logging' must not be advertised: there is no logging/setLevel handler"
         )
         assert should_exit is False
 
@@ -702,6 +699,141 @@ class TestDeadCodeRemoved:
             "_format_relationship_field is only called by the dead _format_schema_as_text. "
             "Remove it along with the rest of the dead cluster."
         )
+
+
+# ---------------------------------------------------------------------------
+# isError for handlers that return the {"result": [...]} shape
+# ---------------------------------------------------------------------------
+
+class TestResultShapeIsError:
+    """Error returns in the {"result": [...]} shape must still surface as isError:true."""
+
+    @pytest.mark.asyncio
+    async def test_processor_passes_is_error_through_result_shape(self):
+        tool_handlers = MagicMock()
+        tool_handlers.handle_call_tool = AsyncMock(return_value={
+            "result": [{"type": "text", "text": "Error: object_type is required"}],
+            "isError": True,
+        })
+        processor = make_processor(tool_handlers=tool_handlers)
+
+        response, _ = await processor.process_request({
+            "jsonrpc": "2.0", "method": "tools/call",
+            "params": {"name": "x", "arguments": {}}, "id": "1",
+        })
+
+        assert response["result"]["isError"] is True
+        assert response["result"]["content"][0]["text"] == "Error: object_type is required"
+
+    @pytest.mark.asyncio
+    async def test_processor_result_shape_without_flag_is_not_error(self):
+        tool_handlers = MagicMock()
+        tool_handlers.handle_call_tool = AsyncMock(return_value={
+            "result": [{"type": "text", "text": "ok"}],
+        })
+        processor = make_processor(tool_handlers=tool_handlers)
+
+        response, _ = await processor.process_request({
+            "jsonrpc": "2.0", "method": "tools/call",
+            "params": {"name": "x", "arguments": {}}, "id": "1",
+        })
+
+        assert response["result"]["isError"] is False
+
+    def test_tool_result_flags_error_text(self):
+        from mcp.types import TextContent
+        from src.app.mcp.tool_handlers import ToolHandlers
+
+        flagged = ToolHandlers._tool_result([TextContent(type="text", text="Error creating control: boom")])
+        assert flagged["isError"] is True
+        assert flagged["result"][0]["text"] == "Error creating control: boom"
+
+        validation = ToolHandlers._tool_result([TextContent(type="text", text="Query validation error: bad")])
+        assert validation["isError"] is True
+
+    def test_tool_result_leaves_success_text_unflagged(self):
+        from mcp.types import TextContent
+        from src.app.mcp.tool_handlers import ToolHandlers
+
+        ok = ToolHandlers._tool_result([TextContent(type="text", text="Created control 'A'")])
+        assert "isError" not in ok
+
+        empty = ToolHandlers._tool_result([])
+        assert "isError" not in empty
+
+    @pytest.mark.asyncio
+    async def test_resolve_auth_calls_real_auth_service(self):
+        """Tool handlers must call a method AuthService actually defines.
+
+        A MagicMock auth_service accepts any attribute, which is how a call to a
+        non-existent method went unnoticed. Use the real class here.
+        """
+        from src.app.auth.service import AuthService
+        from src.app.mcp.context import extract_context_from_arguments
+        from src.app.mcp.tool_handlers import ToolHandlers
+
+        settings = MagicMock()
+        settings.NAMESPACE = ""
+        settings.OPENPAGES_OBJECT_TYPES = []
+        settings.uses_server_credentials = lambda: True
+        settings.get_apikey_header_names = lambda: []
+        handlers = ToolHandlers(
+            object_tools={}, settings=settings, query_tool=None,
+            resource_handlers=None, mcp_server=None,
+            auth_service=AuthService(settings),
+        )
+
+        _, context = extract_context_from_arguments({})
+        auth_override, auth_result = await handlers._resolve_auth_and_user(context)
+
+        assert auth_result is not None
+        assert auth_override is None or isinstance(auth_override, str)
+
+    @pytest.mark.asyncio
+    async def test_query_handler_calls_real_query_tool_signature(self):
+        """The query handler must call QueryTool.execute_query with its real signature.
+
+        autospec makes a wrong call shape raise TypeError, which a plain
+        MagicMock would silently accept.
+        """
+        from mcp.types import TextContent
+        from src.app.tools.query_tool import QueryTool
+        from src.app.mcp.tool_handlers import ToolHandlers
+
+        settings = MagicMock()
+        settings.NAMESPACE = ""
+        settings.OPENPAGES_OBJECT_TYPES = []
+        query_tool = create_autospec(QueryTool, instance=True)
+        query_tool.execute_query.return_value = [TextContent(type="text", text="ok")]
+        handlers = ToolHandlers(
+            object_tools={}, settings=settings, query_tool=query_tool,
+            resource_handlers=None, mcp_server=None, auth_service=None,
+        )
+
+        result = await handlers.handle_openpages_query_tool(
+            {"query": "SELECT [Name] FROM [SOXRisk]", "limit": 1}
+        )
+
+        assert "isError" not in result
+        query_tool.execute_query.assert_awaited_once()
+        passed = query_tool.execute_query.await_args.kwargs["arguments"]
+        assert passed["query"] == "SELECT [Name] FROM [SOXRisk]"
+
+    @pytest.mark.asyncio
+    async def test_get_skill_without_name_is_error(self):
+        from src.app.mcp.tool_handlers import ToolHandlers
+
+        settings = MagicMock()
+        settings.NAMESPACE = ""
+        settings.OPENPAGES_OBJECT_TYPES = []
+        handlers = ToolHandlers(
+            object_tools={}, settings=settings, query_tool=None,
+            resource_handlers=None, mcp_server=None, auth_service=None,
+        )
+
+        result = await handlers.handle_get_skill({})
+
+        assert result.get("isError") is True
 
 
 # ---------------------------------------------------------------------------

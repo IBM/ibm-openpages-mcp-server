@@ -9,7 +9,10 @@ httpx>=0.24.0
 # Configuration & Validation
 pydantic>=2.5.0
 pydantic-settings>=2.1.0
-python-dotenv>=1.0.0
+python-dotenv>=1.2.2  # CVE-2026-28684 (CVSS 6.6)
+
+# Encryption at rest for configuration secrets (imported by src/app/config/settings.py)
+cryptography>=42.0.0
 
 # Date/Time Utilities
 python-dateutil>=2.8.2

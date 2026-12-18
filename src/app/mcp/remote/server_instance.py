@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2026.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 Remote MCP Server Instance Singleton
 
@@ -35,9 +48,6 @@ async def initialize_server_async() -> Optional[MCPServer]:
         _mcp_server_instance = MCPServer(custom_settings=settings)
         logger.info("MCP Server initialized successfully")
         
-        # Initialize authentication eagerly and FAIL FAST on errors
-        # This ensures the server is fully operational before accepting requests
-        logger.info("Initializing OpenPages client authentication...")
         try:
             await _mcp_server_instance.initialize_client()
             logger.info("Client authentication initialized")
@@ -45,18 +55,26 @@ async def initialize_server_async() -> Optional[MCPServer]:
             logger.error(f"Failed to initialize OpenPages client authentication: {auth_error}")
             # Re-raise to prevent server startup
             raise RuntimeError(f"Server startup failed: Cannot connect to OpenPages. {auth_error}") from auth_error
-        
-        # Load schemas eagerly and FAIL FAST on errors
-        # This ensures schemas are available before accepting requests
+
         logger.info("Loading dynamic schemas at startup...")
         try:
-            await _mcp_server_instance.load_dynamic_schemas()
+            # Resolve server credentials for startup schema load (CPD service token if available).
+            startup_auth_override = None
+            if hasattr(_mcp_server_instance, 'auth_service') and _mcp_server_instance.auth_service:
+                try:
+                    provider = _mcp_server_instance.auth_service.make_server_credential_provider()
+                    token = await provider.resolve()
+                    startup_auth_override = token or None
+                except Exception as auth_err:
+                    logger.warning(f"Could not resolve startup auth for schema load: {auth_err}")
+
+            await _mcp_server_instance.load_dynamic_schemas(auth_override=startup_auth_override)
             logger.info("Dynamic schemas loaded successfully at startup")
         except Exception as schema_error:
             logger.error(f"Failed to load dynamic schemas: {schema_error}")
             # Re-raise to prevent server startup
             raise RuntimeError(f"Server startup failed: Cannot load schemas from OpenPages. {schema_error}") from schema_error
-        
+
         # Resource schemas are loaded in background by _background_schema_loader()
         # No need for explicit pre-loading here
         logger.info("Resource schemas loading in background task")

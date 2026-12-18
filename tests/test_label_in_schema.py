@@ -14,7 +14,8 @@ async def test_label_in_schema():
     """Test that label from type definition is included in schema"""
     
     # Create mock settings
-    mock_settings = MagicMock(spec=Settings)
+    mock_settings = MagicMock()
+    mock_settings.INCLUDE_ALL_OBJECT_TYPES = False
     mock_settings.OPENPAGES_OBJECT_TYPES = [
         {
             "type_id": "SOXIssue",
@@ -45,7 +46,7 @@ async def test_label_in_schema():
         ]
     }
     
-    async def mock_get_type_definition(type_id):
+    async def mock_get_type_definition(type_id, *args, **kwargs):
         return issue_type_def
     
     mock_schema_builder.get_type_definition = AsyncMock(side_effect=mock_get_type_definition)

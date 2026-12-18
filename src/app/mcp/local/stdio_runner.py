@@ -1,3 +1,16 @@
+# (C) Copyright IBM Corp. 2025.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
 """
 OpenPages MCP Server Runner - Stdio Mode
 
@@ -146,11 +159,6 @@ async def run_stdio_server(custom_settings: Optional[Settings] = None) -> None:
     finally:
         # CRITICAL: Always cleanup httpx client connection pool to prevent resource leaks
         # This executes regardless of how we exit (normal shutdown, KeyboardInterrupt, or exception)
-        if server:
-            try:
-                await server.cleanup()
-            except Exception as cleanup_error:
-                logger.error(f"Error during MCP server cleanup: {cleanup_error}")
         if server and hasattr(server, 'client') and server.client:
             try:
                 await server.client.close()

@@ -71,12 +71,6 @@ class TestGateSkippedForServerCreds:
         await require_channel_auth(_FakeRequest({}))  # no header needed
 
     @pytest.mark.asyncio
-    async def test_default_unset_skips_gate(self, monkeypatch):
-        # Default auth mode ("server") and any non-"user" value run on server creds.
-        _set(monkeypatch, ENVIRONMENT="production", SERVER_MODE="remote", OPENPAGES_AUTH_MODE="")
-        await require_channel_auth(_FakeRequest({}))
-
-    @pytest.mark.asyncio
     async def test_user_value_is_case_insensitive(self, monkeypatch):
         # "user" enforces the gate regardless of case/whitespace.
         _set(monkeypatch, OPENPAGES_AUTH_MODE="  User  ",

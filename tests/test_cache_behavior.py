@@ -16,6 +16,23 @@ async def test_cache():
     print("Creating MCP server...")
     server = MCPServer(custom_settings=settings)
     
+    # Mock client API methods to avoid network dependencies
+    from unittest.mock import AsyncMock
+    mock_type_def = {
+        "type_id": "SOXIssue",
+        "label": "Issue",
+        "localizedLabel": "Issue",
+        "description": "SOX Issue schema",
+        "field_definitions": [
+            {"name": "Resource ID", "data_type": "ID_TYPE", "required": True, "read_only": True},
+            {"name": "Name", "data_type": "STRING_TYPE", "required": True, "read_only": False},
+            {"name": "Description", "data_type": "STRING_TYPE", "required": False, "read_only": False},
+        ],
+        "associations": []
+    }
+    server.client.get_type_definition = AsyncMock(return_value=mock_type_def)
+    server.client.get_all_object_types = AsyncMock(return_value=[{"name": "SOXIssue"}])
+
     # Initialize
     await server.initialize_client()
     await server.load_dynamic_schemas()
@@ -28,7 +45,7 @@ async def test_cache():
     })
     duration1 = time.time() - start
     print(f"Duration: {duration1:.2f}s")
-    print(f"Cache stats: {server.resource_handlers.get_schema_cache_stats()}")
+    print(f"Cache stats: {await server.resource_handlers.get_schema_cache_stats()}")
     
     print("\n=== Test 2: Second request (should hit cache) ===")
     start = time.time()
@@ -38,7 +55,7 @@ async def test_cache():
     })
     duration2 = time.time() - start
     print(f"Duration: {duration2:.2f}s")
-    print(f"Cache stats: {server.resource_handlers.get_schema_cache_stats()}")
+    print(f"Cache stats: {await server.resource_handlers.get_schema_cache_stats()}")
     
     print("\n=== Test 3: Different mode (should miss cache) ===")
     start = time.time()
@@ -48,7 +65,7 @@ async def test_cache():
     })
     duration3 = time.time() - start
     print(f"Duration: {duration3:.2f}s")
-    print(f"Cache stats: {server.resource_handlers.get_schema_cache_stats()}")
+    print(f"Cache stats: {await server.resource_handlers.get_schema_cache_stats()}")
     
     print("\n=== Test 4: Back to compact (should hit cache) ===")
     start = time.time()
@@ -58,7 +75,7 @@ async def test_cache():
     })
     duration4 = time.time() - start
     print(f"Duration: {duration4:.2f}s")
-    print(f"Cache stats: {server.resource_handlers.get_schema_cache_stats()}")
+    print(f"Cache stats: {await server.resource_handlers.get_schema_cache_stats()}")
     
     # Verify results are identical for same mode
     assert result1 == result2 == result4, "Results should be identical for same mode"

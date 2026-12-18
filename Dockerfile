@@ -27,6 +27,9 @@ USER mcpuser
 EXPOSE 8000
 
 # Environment variables
+# Bind to all interfaces inside the container so the published port is reachable.
+# The application default is 127.0.0.1; the container boundary is the isolation here.
+ENV HOST="0.0.0.0"
 ENV OPENPAGES_BASE_URL=""
 ENV OPENPAGES_USERNAME=""
 ENV OPENPAGES_PASSWORD=""

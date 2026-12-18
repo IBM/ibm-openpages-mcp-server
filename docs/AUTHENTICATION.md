@@ -9,7 +9,13 @@ The GRC MCP Server implements a **two-layer authentication model**:
 
 ## Layer 1: MCP Client to MCP Server
 
-The HTTP endpoint at `/mcp` accepts all incoming requests **without authentication**. Security relies on network-level controls (firewalls, VPNs, private networks).
+The HTTP endpoint at `/mcp` applies a lightweight **connection gate** (`src/app/auth/channel_auth.py`):
+
+- **Server-credential deployments** (dev / local, see `settings.uses_server_credentials()`): the gate is skipped and no header is required.
+- **All other deployments**: a request is allowed only if an `Authorization` header (any scheme) or a configured API-key header is **present**. Otherwise the server returns `401`.
+- **CPD** (`CPD_JWT_VALIDATE` on): the `Authorization` bearer is also verified against CPD's JWKS.
+
+Outside CPD, the gate checks only that a credential header is **present**. It does not validate the value, so it does not prove who the caller is. Identity comes from the per-call user resolver (Layer 2, for example the `op_auth_ticket`). Keep network-level controls (firewalls, VPNs, private networks) in place.
 
 The middleware extracts `X-User-ID` and `X-Session-ID` headers for observability and rate limiting purposes only.
 
@@ -17,25 +23,9 @@ The middleware extracts `X-User-ID` and `X-Session-ID` headers for observability
 
 The server supports **4 authentication methods** with advanced features including automatic token refresh and per-request authentication override.
 
-### Deployment Model Guide
-
-Before configuring authentication, identify your OpenPages deployment model:
-
-| Deployment Model | Authentication Method | Description |
-|-----------------|----------------------|-------------|
-| **On-Premises** | Basic Authentication | Self-hosted OpenPages installations - use username/password |
-| **IBM Cloud Hosted** | Basic Authentication | Traditional IBM Cloud hosted instances - use username/password |
-| **IBM Cloud SaaS** | Bearer (IBM Cloud IAM) | Fully managed SaaS offering - use API key with IAM |
-| **MCSP** | Bearer (MCSP) | Managed Cloud Services Platform - use API key |
-| **CP4D** | Bearer (CP4D) | Cloud Pak for Data on-premises or private cloud - use username/password |
-
-**Important for Local MCP Servers:** If you are running this MCP server locally (not in IBM Cloud) and connecting to an **IBM Cloud hosted** or **on-premises** OpenPages instance, you must use **Basic Authentication**, not Bearer/API key authentication.
-
 ### Authentication Methods
 
 #### 1. Basic Authentication
-
-**Use for:** On-premises deployments, IBM Cloud hosted instances, development environments, or any deployment requiring username/password authentication.
 
 | Setting | Value |
 |---------|-------|
@@ -52,16 +42,13 @@ The header is cached and reused for all subsequent API calls.
 
 **Implementation**: `_create_basic_auth_header()` in [`openpages_client.py`](../src/app/core/openpages_client.py)
 
-#### 2. Bearer — IBM Cloud IAM (SaaS Only)
+#### 2. Bearer — IBM Cloud IAM
 
 | Setting | Value |
 |---------|-------|
 | `OPENPAGES_AUTHENTICATION_TYPE` | `bearer` |
 | Required credentials | `OPENPAGES_APIKEY` + `OPENPAGES_AUTHENTICATION_URL` |
 | URL detection pattern | `iam.cloud.ibm.com` or `iam.test.cloud.ibm.com` |
-| **Deployment Model** | **IBM Cloud SaaS deployments only** |
-
-**Important:** This authentication method is for **IBM Cloud SaaS** deployments only. If you are using **IBM Cloud hosted** OpenPages instances, use **Basic Authentication** (method 1) instead.
 
 **Token exchange flow:**
 - **POST** to auth URL with `Content-Type: application/x-www-form-urlencoded`
@@ -136,20 +123,28 @@ if e.response.status_code == 401 and auth_override is None and self.auth_type ==
 
 ### Per-Request Authentication Override
 
-The server supports **per-request authentication** via the `op_auth_header` context variable, enabling different authentication for each tool call.
+The server supports **per-request authentication** via the `op_auth_ticket` and `op_auth_header` context variables and the `Authorization` and API-key headers, enabling different authentication for each tool call.
 
 **Implementation** ([`tool_handlers.py`](../src/app/mcp/tool_handlers.py) and [`auth/service.py`](../src/app/auth/service.py)):
 
-1. **Context Variable Extraction**: Each tool handler extracts `op_auth_header` from request arguments
-2. **Authentication Resolution**: `AuthService.resolve_for_request()` determines which credentials to use:
-   - If `op_auth_header` is provided → Use passthrough token (WXO flow)
-   - If `op_auth_header` is empty/missing → Use server-configured credentials
+1. **Context Variable Extraction**: Each tool handler extracts `op_auth_ticket` and `op_auth_header` from request arguments
+2. **Authentication Resolution**: `AuthService.resolve_for_request()` determines which credentials to use (see the precedence below)
 3. **Token Validation**: Passthrough tokens are validated for expiry before use
 4. **Request Execution**: The resolved auth token is passed as `auth_override` to OpenPages API calls
 
-**Authentication Precedence:**
-1. **Passthrough Token** (from `op_auth_header`) - Highest priority
-2. **Server Credentials** (from environment variables) - Fallback
+**Authentication Precedence** (`OPENPAGES_AUTH_MODE=user`, highest first):
+1. **Chat Ticket** (from `op_auth_ticket`) - Redeemed for the chat user's token
+2. **Bearer Token** (from the `Authorization` header) - `Basic` is a channel credential and is skipped
+3. **Passthrough Token** (from `op_auth_header`)
+4. **API Key** (from the configured API-key header) - Exchanged for a token
+
+The highest-priority artifact present decides. If it is empty or fails, the request is rejected, never downgraded. If none is present, the request is rejected.
+
+With `OPENPAGES_AUTH_MODE=server`, the resolver ignores all of these and uses the server credentials.
+
+**Ticket redeem:** the redeem call uses the server credentials. On CPD that is the CPD service token; if OpenPages answers 401, the token is refreshed and the redeem retried once.
+
+**A Bearer sent with a ticket is not validated by the resolver (deliberate).** The headers secure the connection and name its owner; the ticket names the user. On CPD the connection gate still verifies the Bearer against JWKS when `CPD_JWT_VALIDATE` is on. Elsewhere the gate only checks that a credential header is present, so the ticket is the only proof of identity. The same holds for an API key sent with a ticket.
 
 **Code flow:**
 ```python
@@ -166,7 +161,7 @@ request_headers = await self._get_request_headers(auth_override)
 - Enables multi-user scenarios where different users have different permissions
 - Supports WXO (Watson Orchestrate) embedded chat scenarios
 - Maintains security by validating passthrough tokens
-- Falls back gracefully to server credentials when no override is provided
+- Server-credential deployments (`OPENPAGES_AUTH_MODE=server`) keep running on server credentials
 
 ### Token Validation
 
@@ -178,6 +173,8 @@ Passthrough tokens (from `op_auth_header`) are validated before use:
 - Validates token is not expired
 - Caches validation results for performance
 - Raises `TokenValidationError` if token is expired or malformed
+
+**Trust model.** Outside CPD, this server does not verify the signature of an `Authorization` bearer or `op_auth_header` token. The check only rejects tokens that are malformed or expired, and the username used for logging comes from the same unverified decode. The token is forwarded to OpenPages, which is the party that accepts or rejects it, so a forged token fails there. Do not treat the logged username as proof of identity. On CPD, `Authorization` bearer tokens are additionally verified against Zen's JWKS (see Layer 1).
 
 ## Authentication Flow
 
@@ -195,16 +192,19 @@ Tool Handler
     │
     ▼
 extract_context_from_arguments()
-    ├── Extracts: op_auth_header (if present)
+    ├── Extracts: op_auth_ticket, op_auth_header (if present)
     └── Validates: only whitelisted context vars accepted
     │
     ▼
 AuthService.resolve_for_request()
-    ├── If op_auth_header provided:
-    │   ├── Validate token (check expiry)
-    │   └── Return PassthroughTokenProvider
-    └── Else:
-        └── Return ServerCredentialProvider
+    ├── If OPENPAGES_AUTH_MODE=server:
+    │   └── Return ServerCredentialProvider
+    └── Else the first artifact present decides (a failure rejects the request):
+        ├── op_auth_ticket: redeem, return TicketTokenProvider
+        ├── Authorization Bearer: validate, return AuthorizationHeaderProvider
+        ├── op_auth_header: validate, return PassthroughTokenProvider
+        ├── API key: exchange, return ApiKeyTokenProvider
+        └── None: reject
     │
     ▼
 Tool Execution (e.g., GenericObjectTools.upsert_object)
@@ -239,7 +239,7 @@ See [`.env.example`](../.env.example) for all available options.
 
 ### Example Configurations
 
-#### Basic Authentication (On-Premises / IBM Cloud Hosted)
+#### Basic Authentication
 ```env
 OPENPAGES_AUTHENTICATION_TYPE=basic
 OPENPAGES_USERNAME=admin
@@ -247,22 +247,13 @@ OPENPAGES_PASSWORD=your_password
 OPENPAGES_BASE_URL=https://openpages.example.com
 ```
 
-**Use this for:**
-- On-premises OpenPages installations
-- IBM Cloud hosted instances
-- Local MCP servers connecting to IBM Cloud hosted environments
-
-#### IBM Cloud IAM (IBM Cloud SaaS Only)
+#### IBM Cloud IAM
 ```env
 OPENPAGES_AUTHENTICATION_TYPE=bearer
 OPENPAGES_APIKEY=your_api_key
 OPENPAGES_AUTHENTICATION_URL=https://iam.cloud.ibm.com/identity/token
 OPENPAGES_BASE_URL=https://openpages.cloud.ibm.com
 ```
-
-**Use this for:**
-- IBM Cloud SaaS deployments only
-- **Not** for IBM Cloud hosted instances
 
 #### CP4D
 ```env
