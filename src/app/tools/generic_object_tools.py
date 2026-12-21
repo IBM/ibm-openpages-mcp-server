@@ -311,7 +311,12 @@ class GenericObjectTools(BaseTool):
                 # No ID or path provided, check by name
                 try:
                     safe_type = validate_oql_identifier(self.type_id)
-                    safe_name = escape_oql_value(name)
+                    try:
+                        safe_name = escape_oql_value(name)
+                    except ValueError as e:
+                        # An unusable name must not fall through to insert: it could create a
+                        # duplicate of an existing object whose name could not be looked up.
+                        return [TextContent(type="text", text=f"Error: Invalid name for {self.display_name.lower()}: {str(e)}")]
                     query = f"SELECT [Resource ID], [Name] FROM [{safe_type}] WHERE [Name] = '{safe_name}' LIMIT 2"
                     result = await self.client.query(query, auth_override=auth_override)
                     existing_objects = result.get('rows', [])
@@ -1263,8 +1268,9 @@ class GenericObjectTools(BaseTool):
         
         # Build query with selected fields
         # Validate all selected fields and the object type before interpolating them.
-        # Fields beyond the required ones come from the type definition, not from the caller,
-        # so a schema field with an unexpected name is skipped instead of failing the query.
+        # Fields beyond the required ones are named by the type definition (either all of them,
+        # or the ones the caller asked for, resolved through the schema mapping), so one whose
+        # name is outside the allowlist is skipped instead of failing the whole query.
         validated_selected_fields = []
         skipped_field_count = 0
         for sel_field in selected_fields:

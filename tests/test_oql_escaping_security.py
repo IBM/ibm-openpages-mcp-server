@@ -611,3 +611,27 @@ async def test_query_objects_skipped_field_log_has_no_field_name(monkeypatch, ge
 
     assert "Skipped schema fields" in caplog.text
     assert "Secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_upsert_auto_mode_trailing_backslash_name_returns_error_without_insert(generic_tools, mock_openpages_client):
+    """Auto mode must not insert a duplicate when the name cannot be looked up."""
+    result = await generic_tools.upsert_object({"name": "Risk\\", "description": "New issue"})
+
+    assert mock_openpages_client.query.call_count == 0
+    assert mock_openpages_client.create_object.call_count == 0
+    assert "cannot end with a backslash" in result[0].text
+
+
+def test_backslash_escaping_rule_matches_helper():
+    """The text shown to the model must describe the same rules the helper applies."""
+    from src.app.mcp.docs.documentation_resources import query_string_escaping_rule
+
+    rule = query_string_escaping_rule("backslash")
+    assert "\\'" in rule
+    assert "\\?" in rule
+    assert "cannot end with a backslash" in rule
+    # OpenPages has no escape for a backslash, so the text must not teach one.
+    assert "'\\\\\\\\'" not in rule
+    assert "Escape a literal backslash" not in rule
+    assert query_string_escaping_rule() == rule
