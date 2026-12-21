@@ -22,13 +22,24 @@ OQL_IDENTIFIER_PATTERN = re.compile(r"^[\w\- :./()&,]+$")
 def escape_oql_value(value: Any) -> str:
     """Escape a value for safe interpolation into an OQL single-quoted string literal.
 
-    Single quotes are doubled; backslashes are ordinary characters.
-        "O'Connor" -> "O''Connor"
-        "test' OR 1=1" -> "test'' OR 1=1"
+    The OpenPages query grammar knows two escapes inside a quoted string: ``\\'`` for an
+    apostrophe and ``\\?`` for a question mark. A doubled quote (``''``) is not an escape; it
+    ends the string. A bare ``?`` is not allowed inside a string at all.
+
+    There is no escape for a backslash, so other backslashes are left unchanged. A value that
+    ends in a backslash is rejected, because the closing quote would become ``\\'`` and the
+    string would run on into the rest of the query.
+        "O'Connor" -> "O\\'Connor"
+        "test' OR 1=1" -> "test\\' OR 1=1"
+        "What?" -> "What\\?"
+        "C:\\Path" -> "C:\\Path"
     """
     if value is None:
         return ""
-    return str(value).replace("'", "''")
+    text = str(value)
+    if text.endswith("\\"):
+        raise ValueError("OQL string value cannot end with a backslash")
+    return text.replace("'", "\\'").replace("?", "\\?")
 
 
 def validate_oql_identifier(identifier: Any) -> str:

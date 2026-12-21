@@ -1262,11 +1262,26 @@ class GenericObjectTools(BaseTool):
                 selected_fields.append(openpages_field)
         
         # Build query with selected fields
-        # Validate all selected fields and the object type before interpolating them
+        # Validate all selected fields and the object type before interpolating them.
+        # Fields beyond the required ones come from the type definition, not from the caller,
+        # so a schema field with an unexpected name is skipped instead of failing the query.
         validated_selected_fields = []
+        skipped_field_count = 0
         for sel_field in selected_fields:
-            safe_sel_field = validate_oql_identifier(sel_field.strip('[]'))
+            if sel_field in required_fields:
+                safe_sel_field = validate_oql_identifier(sel_field.strip('[]'))
+            else:
+                try:
+                    safe_sel_field = validate_oql_identifier(sel_field.strip('[]'))
+                except ValueError:
+                    skipped_field_count += 1
+                    continue
             validated_selected_fields.append(f"[{safe_sel_field}]")
+        if skipped_field_count:
+            logger.warning(
+                "Skipped schema fields with names outside the allowed identifier characters",
+                extra={"object_type": self.type_id, "skipped_field_count": skipped_field_count},
+            )
         safe_type = validate_oql_identifier(self.type_id)
         query = f"""
         SELECT {', '.join(validated_selected_fields)}

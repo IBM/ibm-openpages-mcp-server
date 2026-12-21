@@ -23,6 +23,39 @@ from src.app.mcp.tool_handlers import ToolHandlers
 from src.app.tools.generic_object_tools import GenericObjectTools
 
 
+def _read_quoted_string(text):
+    """Tokenize one OQL quoted string the way the OpenPages lexer does.
+
+    Inside a quoted string the grammar knows two escapes, ``\\'`` and ``\\?``. Any other
+    character is literal, except a bare ``'`` (ends the string) and a bare ``?`` (not allowed).
+    Returns ``(value, end)`` where ``end`` is the index just past the closing quote.
+    """
+    assert text.startswith("'")
+    value = []
+    i = 1
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text) and text[i + 1] in ("'", "?"):
+            value.append(text[i + 1])
+            i += 2
+        elif ch == "'":
+            return "".join(value), i + 1
+        elif ch == "?":
+            raise AssertionError("bare '?' is not allowed inside an OQL string")
+        else:
+            value.append(ch)
+            i += 1
+    raise AssertionError("unterminated OQL string")
+
+
+def _assert_single_literal(raw_value):
+    """The escaped value must lex as exactly one string literal holding the original value."""
+    literal = "'" + escape_oql_value(raw_value) + "'"
+    value, end = _read_quoted_string(literal)
+    assert value == raw_value
+    assert end == len(literal), "string literal ended early; the rest would be read as query code"
+
+
 def test_escape_oql_value_basics():
     """Verify escape_oql_value handles basic types, None, and strings."""
     assert escape_oql_value(None) == ""
@@ -32,13 +65,47 @@ def test_escape_oql_value_basics():
     assert escape_oql_value(True) == "True"
 
 
-def test_escape_oql_value_doubled():
-    """Verify escape_oql_value doubles single quotes and leaves backslashes ordinary."""
-    assert escape_oql_value("O'Connor") == "O''Connor"
-    assert escape_oql_value("Vendor's Policy") == "Vendor''s Policy"
+def test_escape_oql_value_backslash_grammar():
+    """Verify quotes and question marks get a backslash and other backslashes are unchanged."""
+    assert escape_oql_value("O'Connor") == "O\\'Connor"
+    assert escape_oql_value("Vendor's Policy") == "Vendor\\'s Policy"
+    assert escape_oql_value("What?") == "What\\?"
     assert escape_oql_value(r"C:\Path\File") == r"C:\Path\File"
-    assert escape_oql_value("test' OR [Resource ID] > '0") == "test'' OR [Resource ID] > ''0"
-    assert escape_oql_value("'; DROP TABLE [SOXRisk]; --") == "''; DROP TABLE [SOXRisk]; --"
+    assert escape_oql_value("test' OR [Resource ID] > '0") == "test\\' OR [Resource ID] > \\'0"
+    assert escape_oql_value("'; DROP TABLE [SOXRisk]; --") == "\\'; DROP TABLE [SOXRisk]; --"
+
+
+@pytest.mark.parametrize("payload", [
+    "O'Brien",
+    "x' OR [Resource ID] = 1234",
+    "x\\' OR [Resource ID] = 1234",   # backslash before a quote
+    "a\\'b",
+    "'; DROP TABLE [SOXRisk]; --",
+    r"C:\Path\File",
+    "What?",
+    "Is this a risk?",
+    "a\\?b",
+])
+def test_escaped_value_lexes_as_one_literal(payload):
+    """The escaped value must stay inside a single string literal (no early close)."""
+    _assert_single_literal(payload)
+
+
+@pytest.mark.parametrize("payload", ["a\\", "C:\\Path\\", "\\", " OR [Resource ID] = 1234\\"])
+def test_escape_oql_value_rejects_trailing_backslash(payload):
+    """A trailing backslash would turn the closing quote into an escaped quote."""
+    with pytest.raises(ValueError, match="cannot end with a backslash"):
+        escape_oql_value(payload)
+
+
+def test_doubled_quote_escaping_would_close_the_literal_early():
+    """Regression: doubling quotes leaves a backslash live, so the string closes early.
+
+    ``x\\' OR ...`` doubled to ``x\\'' OR ...`` lexes as the string ``x'`` followed by query code.
+    """
+    doubled = "'" + "x\\' OR [Resource ID] = 1234".replace("'", "''") + "'"
+    _, end = _read_quoted_string(doubled)
+    assert end < len(doubled)
 
 
 def test_validate_oql_identifier():
@@ -109,7 +176,7 @@ def generic_tools(mock_openpages_client):
 
 @pytest.mark.asyncio
 async def test_upsert_explicit_update_escapes_name(monkeypatch, generic_tools, mock_openpages_client):
-    """Verify explicit update query by name doubles single quotes."""
+    """Verify explicit update query by name escapes quotes with a backslash."""
     mock_openpages_client.query.return_value = {
         "rows": [{"fields": [{"value": "123"}, {"value": "Test's Name"}]}]
     }
@@ -123,7 +190,7 @@ async def test_upsert_explicit_update_escapes_name(monkeypatch, generic_tools, m
 
     assert mock_openpages_client.query.call_count == 1
     executed_query = mock_openpages_client.query.call_args[0][0]
-    assert "WHERE [Name] = 'O''Brien'' OR [Resource ID] > ''0'" in executed_query
+    assert r"WHERE [Name] = 'O\'Brien\' OR [Resource ID] > \'0'" in executed_query
 
 
 @pytest.mark.asyncio
@@ -137,7 +204,7 @@ async def test_upsert_auto_mode_escapes_name(monkeypatch, generic_tools, mock_op
 
     assert mock_openpages_client.query.call_count == 1
     executed_query = mock_openpages_client.query.call_args[0][0]
-    assert r"WHERE [Name] = 'Malicious'' OR 1=1 --'" in executed_query
+    assert r"WHERE [Name] = 'Malicious\' OR 1=1 --'" in executed_query
 
 
 @pytest.mark.asyncio
@@ -154,7 +221,7 @@ async def test_parent_name_resolution_escapes_quotes(generic_tools, mock_openpag
     })
 
     executed_query = mock_openpages_client.query.call_args_list[0][0][0]
-    assert "SELECT [Resource ID] FROM [SOXBusEntity] WHERE [Name] = 'Parent''s Name'' OR ''1''=''1'" in executed_query
+    assert r"SELECT [Resource ID] FROM [SOXBusEntity] WHERE [Name] = 'Parent\'s Name\' OR \'1\'=\'1'" in executed_query
 
 
 @pytest.mark.asyncio
@@ -181,7 +248,7 @@ async def test_field_value_name_resolution_escapes_quotes(monkeypatch, generic_t
     resolved_id = await generic_tools._resolve_association_value(payload, target_type="SOXRisk")
     assert mock_openpages_client.query.call_count == 1
     executed_query = mock_openpages_client.query.call_args[0][0]
-    assert r"SELECT [Resource ID] FROM [SOXRisk] WHERE [Name] = 'Target''s Object'' OR 1=1'" in executed_query
+    assert r"SELECT [Resource ID] FROM [SOXRisk] WHERE [Name] = 'Target\'s Object\' OR 1=1'" in executed_query
     assert resolved_id == "777"
 
     # Case 4: dict with type and name
@@ -190,7 +257,7 @@ async def test_field_value_name_resolution_escapes_quotes(monkeypatch, generic_t
     resolved_id = await generic_tools._resolve_association_value(dict_payload)
     assert mock_openpages_client.query.call_count == 1
     executed_query = mock_openpages_client.query.call_args[0][0]
-    assert r"SELECT [Resource ID] FROM [SOXControl] WHERE [Name] = 'Control''s Rule'' OR ''a''=''a'" in executed_query
+    assert r"SELECT [Resource ID] FROM [SOXControl] WHERE [Name] = 'Control\'s Rule\' OR \'a\'=\'a'" in executed_query
 
 
 @pytest.mark.asyncio
@@ -204,7 +271,7 @@ async def test_associate_objects_by_name_escapes_quotes(monkeypatch, generic_too
 
     assert mock_openpages_client.query.call_count >= 1
     executed_query = mock_openpages_client.query.call_args_list[0][0][0]
-    assert r"WHERE [Name] = 'Issue''s Name'' OR 1=1'" in executed_query
+    assert r"WHERE [Name] = 'Issue\'s Name\' OR 1=1'" in executed_query
 
 
 @pytest.mark.asyncio
@@ -218,7 +285,7 @@ async def test_dissociate_objects_by_name_escapes_quotes(monkeypatch, generic_to
 
     assert mock_openpages_client.query.call_count >= 1
     executed_query = mock_openpages_client.query.call_args_list[0][0][0]
-    assert r"WHERE [Name] = 'Issue''s Name'' OR 1=1'" in executed_query
+    assert r"WHERE [Name] = 'Issue\'s Name\' OR 1=1'" in executed_query
 
 
 @pytest.mark.asyncio
@@ -253,10 +320,10 @@ async def test_query_objects_escapes_all_filters(monkeypatch, generic_tools, moc
     executed_query = mock_openpages_client.query.call_args[0][0]
     
     # Check text and wildcard filters
-    assert r"[Name] LIKE '%Risk''s Item%'" in executed_query
-    assert r"[Title] LIKE '%Title'' OR 1=1%'" in executed_query
-    assert r"[Description] LIKE '%Desc'' OR ''a''=''a%'" in executed_query
-    assert r"[Created By] = 'user'' OR ''admin''=''admin'" in executed_query
+    assert r"[Name] LIKE '%Risk\'s Item%'" in executed_query
+    assert r"[Title] LIKE '%Title\' OR 1=1%'" in executed_query
+    assert r"[Description] LIKE '%Desc\' OR \'a\'=\'a%'" in executed_query
+    assert r"[Created By] = 'user\' OR \'admin\'=\'admin'" in executed_query
     
     # Check date filters
     assert r"[Creation Date] >= '2024-01-01'" in executed_query
@@ -265,12 +332,12 @@ async def test_query_objects_escapes_all_filters(monkeypatch, generic_tools, moc
     assert r"[Last Modification Date] <= '2024-06-30'" in executed_query
     
     # Check location and owner
-    assert r"[Location] = '/OpenPages/Path''s'" in executed_query
+    assert r"[Location] = '/OpenPages/Path\'s'" in executed_query
     assert r"[Owner] = 'AdminUser'" in executed_query
     
     # Check dynamic filters
-    assert r"[status] = 'Open'' OR ''Closed'" in executed_query
-    assert r"[categories] IN ('Audit''s Cat', 'Sec''urity')" in executed_query
+    assert r"[status] = 'Open\' OR \'Closed'" in executed_query
+    assert r"[categories] IN ('Audit\'s Cat', 'Sec\'urity')" in executed_query
     assert r"[is_active] = TRUE" in executed_query
     assert r"[score] = 100" in executed_query
 
@@ -305,7 +372,7 @@ async def test_openpages_client_get_object_count_escaping_and_validation(monkeyp
     )
     assert count == 42
     executed_statement = client.query.call_args[0][0]
-    assert r"SELECT COUNT(*) FROM [SOXRisk] WHERE [Status] = 'Active'' OR 1=1' AND [OPSS-Risk:Inherent Risk] = 'High''s Level' AND  [Location] LIKE '/Path''s/Risk%' " == executed_statement
+    assert r"SELECT COUNT(*) FROM [SOXRisk] WHERE [Status] = 'Active\' OR 1=1' AND [OPSS-Risk:Inherent Risk] = 'High\'s Level' AND  [Location] LIKE '/Path\'s/Risk%' " == executed_statement
 
     # Invalid object type raises ValueError before query
     with pytest.raises(ValueError, match="forbidden characters"):
@@ -337,7 +404,7 @@ async def test_openpages_client_object_name_exists(monkeypatch):
     )
     assert exists is True
     executed_statement = client.query.call_args[0][0]
-    assert r"SELECT [Name] FROM [SOXRisk] WHERE [Name] = 'Risk''s Item'" == executed_statement
+    assert r"SELECT [Name] FROM [SOXRisk] WHERE [Name] = 'Risk\'s Item'" == executed_statement
 
     with pytest.raises(ValueError, match="forbidden characters"):
         await OpenPagesClient.object_name_exists(
@@ -371,7 +438,7 @@ async def test_tool_handlers_upsert_copy_from_name_escapes_quotes(monkeypatch):
         "copy_from": "Source' OR 1=1 --",
     })
     query_name = client.query.call_args[0][0]
-    assert r"SELECT [Resource ID], [Name] FROM [SOXIssue] WHERE [Name] = 'Source'' OR 1=1 --' LIMIT 2" == query_name
+    assert r"SELECT [Resource ID], [Name] FROM [SOXIssue] WHERE [Name] = 'Source\' OR 1=1 --' LIMIT 2" == query_name
 
 
 @pytest.mark.asyncio
@@ -414,3 +481,133 @@ async def test_query_objects_rejects_bracketed_type_id(mock_openpages_client):
     with pytest.raises(ValueError, match="forbidden characters"):
         await bad_tools.query_objects({})
     assert mock_openpages_client.query.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_upsert_name_with_backslash_quote_stays_one_literal(generic_tools, mock_openpages_client):
+    """A backslash before a quote must not close the name literal early."""
+    payload = "x\\' OR [Resource ID] = 1234"
+    await generic_tools.upsert_object({"name": payload, "description": "New issue"})
+
+    executed_query = mock_openpages_client.query.call_args[0][0]
+    prefix = "SELECT [Resource ID], [Name] FROM [SOXIssue] WHERE [Name] = "
+    assert executed_query.startswith(prefix)
+    value, end = _read_quoted_string(executed_query[len(prefix):])
+    assert value == payload
+    assert executed_query[len(prefix) + end:] == " LIMIT 2"
+
+
+@pytest.mark.asyncio
+async def test_upsert_name_with_question_mark_is_escaped(generic_tools, mock_openpages_client):
+    """A bare '?' is a syntax error in OpenPages, so it must be written as \\?."""
+    await generic_tools.upsert_object({"name": "Is this a risk?", "description": "New issue"})
+
+    executed_query = mock_openpages_client.query.call_args[0][0]
+    assert r"WHERE [Name] = 'Is this a risk\?'" in executed_query
+
+
+@pytest.mark.asyncio
+async def test_upsert_update_with_trailing_backslash_is_rejected(generic_tools, mock_openpages_client):
+    """An explicit update by a name ending in a backslash is refused before any query is sent."""
+    result = await generic_tools.upsert_object({
+        "operation": "update",
+        "name": "Risk\\",
+        "description": "Updated issue",
+    })
+    assert mock_openpages_client.query.call_count == 0
+    assert "cannot end with a backslash" in result[0].text
+
+
+@pytest.mark.asyncio
+async def test_query_objects_trailing_backslash_cannot_swallow_next_filter(generic_tools, mock_openpages_client):
+    """created_by ending in a backslash must not run on into the last_modified_by filter."""
+    with pytest.raises(ValueError, match="cannot end with a backslash"):
+        await generic_tools.query_objects({
+            "created_by": "a\\",
+            "last_modified_by": " OR [Resource ID] = 1234",
+        })
+    assert mock_openpages_client.query.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_query_objects_filters_with_backslash_quote_stay_separate(generic_tools, mock_openpages_client):
+    """Two filters that each contain a backslash before a quote stay two separate literals."""
+    created_by = "a\\' OR 1=1 --"
+    last_modified_by = "b\\'c"
+    await generic_tools.query_objects({
+        "created_by": created_by,
+        "last_modified_by": last_modified_by,
+    })
+    executed_query = mock_openpages_client.query.call_args[0][0]
+
+    marker = "[Created By] = "
+    start = executed_query.index(marker) + len(marker)
+    value, end = _read_quoted_string(executed_query[start:])
+    assert value == created_by
+    rest = executed_query[start + end:]
+    assert rest.startswith(" AND [Last Modified By] = ")
+
+    start2 = len(" AND [Last Modified By] = ")
+    value2, end2 = _read_quoted_string(rest[start2:])
+    assert value2 == last_modified_by
+    assert rest[start2 + end2:].lstrip().startswith("ORDER BY")
+
+
+def _patch_field_mappings(monkeypatch, generic_tools, field_def_map, field_mapping=None):
+    """Make the type definition return the given fields."""
+    mapping = field_mapping if field_mapping is not None else {n: f"[{n}]" for n in field_def_map}
+    monkeypatch.setattr(
+        generic_tools,
+        "_get_field_mappings",
+        AsyncMock(return_value=(mapping, {}, field_def_map)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_query_objects_skips_schema_field_with_invalid_name(monkeypatch, generic_tools, mock_openpages_client):
+    """A schema field name outside the allowlist is skipped, not fatal for the whole query."""
+    _patch_field_mappings(monkeypatch, generic_tools, {
+        "Status": {},
+        "Bad] FROM [SOXIssue] --": {},
+        "Cost %": {},
+        "OPSS-Risk:Rating": {},
+    })
+
+    await generic_tools.query_objects({"fetch_all_properties": True})
+
+    assert mock_openpages_client.query.call_count == 1
+    executed_query = mock_openpages_client.query.call_args[0][0]
+    assert "[Status]" in executed_query
+    assert "[OPSS-Risk:Rating]" in executed_query
+    assert "Bad]" not in executed_query
+    assert "Cost %" not in executed_query
+
+
+@pytest.mark.asyncio
+async def test_query_objects_skips_invalid_requested_schema_field(monkeypatch, generic_tools, mock_openpages_client):
+    """A requested field whose schema name is invalid is skipped; valid ones still run."""
+    _patch_field_mappings(
+        monkeypatch,
+        generic_tools,
+        field_def_map={},
+        field_mapping={"Status": "[Status]", "Evil": "[Evil] FROM [SOXRisk] --"},
+    )
+
+    await generic_tools.query_objects({"fields": ["Status", "Evil"]})
+
+    executed_query = mock_openpages_client.query.call_args[0][0]
+    assert "[Status]" in executed_query
+    assert "Evil" not in executed_query
+    assert "SOXRisk" not in executed_query
+
+
+@pytest.mark.asyncio
+async def test_query_objects_skipped_field_log_has_no_field_name(monkeypatch, generic_tools, mock_openpages_client, caplog):
+    """The warning reports a count only, never the rejected name."""
+    _patch_field_mappings(monkeypatch, generic_tools, {"Secret] --": {}, "Status": {}})
+
+    with caplog.at_level("WARNING"):
+        await generic_tools.query_objects({"fetch_all_properties": True})
+
+    assert "Skipped schema fields" in caplog.text
+    assert "Secret" not in caplog.text

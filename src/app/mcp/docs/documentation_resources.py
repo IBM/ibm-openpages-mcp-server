@@ -781,7 +781,7 @@ class DocumentationResources:
         return json.dumps(content, separators=(',', ':'))
 
 
-def query_string_escaping_rule(escape_style: str = "doubled") -> str:
+def query_string_escaping_rule(escape_style: str = "backslash") -> str:
     """Return the escaping rule documentation snippet for the given escape style."""
     if escape_style == "backslash":
         return (
