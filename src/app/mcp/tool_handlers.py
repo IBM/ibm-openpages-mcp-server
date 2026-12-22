@@ -53,6 +53,7 @@ from src.app.mcp.context import (
     extract_context_from_arguments,
 )
 from src.app.observability import metrics as metrics_module
+from src.app.core.query_syntax import escape_oql_value, validate_oql_identifier
 from src.app.observability.logger import get_logger, log_method_call, set_request_context
 from src.app.observability.tracing import (
     is_tracing_enabled,
@@ -733,7 +734,9 @@ class ToolHandlers:
                         elif copy_from.startswith('/'):
                             source_obj = await tool.client.get_content(copy_from, auth_override=auth_override)
                         else:
-                            query = f"SELECT [Resource ID], [Name] FROM [{tool.type_id}] WHERE [Name] = '{copy_from}' LIMIT 2"
+                            safe_type = validate_oql_identifier(tool.type_id)
+                            safe_copy_from = escape_oql_value(copy_from)
+                            query = f"SELECT [Resource ID], [Name] FROM [{safe_type}] WHERE [Name] = '{safe_copy_from}' LIMIT 2"
                             result = await tool.client.query(query, auth_override=auth_override)
                             rows = result.get('rows', [])
                             

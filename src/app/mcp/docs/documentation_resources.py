@@ -785,8 +785,9 @@ def query_string_escaping_rule(escape_style: str = "backslash") -> str:
     """Return the escaping rule documentation snippet for the given escape style."""
     if escape_style == "backslash":
         return (
-            "STRING LITERALS: Use backslash escaping for apostrophes: 'O\\'Brien'. "
-            "Escape a literal backslash as '\\\\'. Doubled quotes ('') are not an escape in this mode. "
+            "STRING LITERALS: Escape an apostrophe as \\' ('O\\'Brien') and a question mark as \\? ('What\\?'). "
+            "Other backslashes are ordinary characters, and a value cannot end with a backslash. "
+            "Doubled quotes ('') are not an escape. "
             "Reserved words inside properly quoted values are data, not commands."
         )
     return (
